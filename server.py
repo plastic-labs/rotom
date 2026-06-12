@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""
+Context Trace Viewer — stateful backend for Hermes session traces.
+
+Reads from the LIVE session store: ~/.hermes/state.db (SQLite).
+The old .jsonl files stopped being written in May 2026; everything since
+lives in state.db (sessions + messages tables). This backend reads that.
+
+Endpoints:
+  GET /            -> the viewer HTML
+  GET /sessions    -> recent sessions (id, title, model, tokens, times)
+  GET /trace/<id>  -> { session_id, meta, system_prompt, turn_count, turns[] }
+  GET /token       -> TV bearer token (for the share button)
+  GET /health      -> { status: ok }
+
+Run:
+  python3 server.py
+Then open http://100.108.173.72:32850/
+"""
+
+import json
+import sqlite3
+import time
+import urllib.request
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+from urllib.parse import urlparse, unquote
+from pathlib import Path
+
+# TV serves the *active* canonical theme stylesheet here. We proxy it so this
+# URL-artifact page (served off our own port, outside TV's bundle pipeline) can
+# still inherit live honcho tokens. Cached briefly so a theme flip propagates.
+TV_BASE = "http://127.0.0.1:32848"
+_CANON_CACHE = {"body": b"", "ts": 0.0}
+_CANON_TTL = 20  # seconds
+
+HERMES_HOME = Path.home() / ".hermes"
+STATE_DB = HERMES_HOME / "state.db"
+TV_TOKEN = Path.home() / ".television" / "state" / "token"
+
+PORT = 32850
+HOST = "0.0.0.0"
+
+
+def _connect():
+    """Read-only connection to the live state DB (won't block the writer)."""
+    con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _classify_origin(source, parent_session_id):
+    """Classify who actually initiated a session, for visual hierarchy.
+
+    The 'user' messages in a session were not necessarily typed by Vince:
+      - subagent  : delegated task (has a parent_session_id) — the 'user'
+                    message is the goal the PARENT agent wrote, not Vince.
+      - cron      : a scheduled job kicked it off, no human in the loop.
+      - cli       : a one-shot `hermes chat -q ...` (often a test/automation).
+      - acp       : IDE / ACP-driven.
+      - user      : a real interactive session Vince drove (discord, etc.).
+    parent_session_id wins over source: a delegated subagent can carry any
+    source string but is still a subagent.
+    """
+    if parent_session_id:
+        return "subagent"
+    s = (source or "").lower()
+    if s == "cron" or s.startswith("cron"):
+        return "cron"
+    if s == "cli":
+        return "cli"
+    if s == "acp":
+        return "acp"
+    return "user"
+
+
+def _lookup_title(session_id):
+    """Resolve a session's title (for showing a subagent's parent), or None."""
+    if not session_id:
+        return None
+    con = _connect()
+    try:
+        r = con.execute(
+            "SELECT title FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        return (r["title"] if r else None)
+    except Exception:
+        return None
+    finally:
+        con.close()
+
+
+def load_sessions(limit=150):
+    """Recent, non-archived sessions that actually have messages."""
+    con = _connect()
+    try:
+        rows = con.execute(
+            """
+            SELECT s.id, s.source, s.model, s.title,
+                   s.started_at, s.ended_at, s.message_count,
+                   s.input_tokens, s.output_tokens,
+                   s.estimated_cost_usd, s.archived, s.parent_session_id
+            FROM sessions s
+            WHERE s.message_count > 0
+            ORDER BY s.started_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            out.append({
+                "session_id": r["id"],
+                "display_name": (r["title"] or r["id"]),
+                "platform": r["source"],
+                "origin": _classify_origin(r["source"], r["parent_session_id"]),
+                "parent_session_id": r["parent_session_id"],
+                "model": r["model"],
+                "message_count": r["message_count"],
+                "input_tokens": r["input_tokens"] or 0,
+                "output_tokens": r["output_tokens"] or 0,
+                "last_prompt_tokens": r["input_tokens"] or 0,
+                "started_at": r["started_at"],
+                "updated_at": r["ended_at"] or r["started_at"],
+                "archived": bool(r["archived"]),
+                "cost_usd": r["estimated_cost_usd"] or 0,
+            })
+        return out
+    finally:
+        con.close()
+
+
+def load_session_meta(session_id):
+    con = _connect()
+    try:
+        r = con.execute(
+            """
+            SELECT id, source, model, title, system_prompt,
+                   started_at, ended_at, message_count,
+                   input_tokens, output_tokens, estimated_cost_usd,
+                   cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                   actual_cost_usd, api_call_count, parent_session_id
+            FROM sessions WHERE id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        if not r:
+            return None
+        return dict(r)
+    finally:
+        con.close()
+
+
+def _parse_tool_calls(raw):
+    if not raw:
+        return []
+    try:
+        tc = json.loads(raw)
+        return tc if isinstance(tc, list) else []
+    except Exception:
+        return []
+
+
+def load_messages(session_id):
+    con = _connect()
+    try:
+        rows = con.execute(
+            """
+            SELECT id, role, content, tool_call_id, tool_calls, tool_name,
+                   timestamp, token_count, finish_reason, reasoning,
+                   reasoning_content
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY id ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def load_prompt_snapshots(session_id):
+    """Load the per-turn Honcho recall blocks captured at API-call time.
+
+    Returns the FIRST snapshot per turn_id (lowest api_call_index) — that's
+    the recall block as it was assembled for that turn's opening API call.
+    Ordered by id so the list lines up chronologically with the turn list.
+    The table only has rows when Hermes ran with trace.capture_honcho on, so
+    this gracefully returns [] on older sessions or a missing table.
+    """
+    con = _connect()
+    try:
+        # Guard: table may not exist on very old viewer DBs.
+        has = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='prompt_snapshots'"
+        ).fetchone()
+        if not has:
+            return []
+        rows = con.execute(
+            """
+            SELECT id, message_id, turn_id, api_call_index, created_at,
+                   honcho_block, honcho_tokens, total_input_tokens,
+                   cache_read_tokens, cache_write_tokens, model
+            FROM prompt_snapshots
+            WHERE session_id = ?
+            ORDER BY id ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        # Collapse to the first snapshot per turn_id (the turn's opening call).
+        by_turn = {}
+        order = []
+        for r in rows:
+            d = dict(r)
+            tid = d.get("turn_id")
+            key = tid if tid else f"__call_{d['id']}"
+            if key not in by_turn:
+                by_turn[key] = d
+                order.append(key)
+        return [by_turn[k] for k in order]
+    finally:
+        con.close()
+
+
+def parse_turns(messages):
+    """Group ordered messages into logical turns.
+
+    A turn = one user message + every assistant/tool message that follows it
+    until the next user message (or end). Sessions that begin mid-stream
+    (resumes / interrupted turns) get a leading turn with user=None.
+
+    Returns a list of turns, each: {"user": <msg|None>, "msgs": [<msg>...]}
+    where "msgs" preserves the full chronological assistant/tool sequence.
+    """
+    turns = []
+    current = None
+
+    def fresh():
+        return {"user": None, "msgs": []}
+
+    for m in messages:
+        role = m.get("role")
+        if role == "user":
+            if current and (current["user"] or current["msgs"]):
+                turns.append(current)
+            current = fresh()
+            current["user"] = m
+        elif role in ("assistant", "tool"):
+            if current is None:
+                current = fresh()
+            current["msgs"].append(m)
+
+    if current and (current["user"] or current["msgs"]):
+        turns.append(current)
+    return turns
+
+
+def _summarize_tool_calls(assistant_msg):
+    """Extract the assistant's tool calls as {name, arguments} dicts, keyed by call_id."""
+    tcs = _parse_tool_calls(assistant_msg.get("tool_calls"))
+    out = []
+    for tc in tcs:
+        fn = (tc.get("function") or {})
+        out.append({
+            "call_id": tc.get("call_id") or tc.get("id"),
+            "name": fn.get("name", "?"),
+            "arguments": fn.get("arguments", ""),
+        })
+    return out
+
+
+def _pretty_args(name, args):
+    """Pull the human-meaningful payload out of a tool call's JSON arguments."""
+    if not args:
+        return ""
+    try:
+        d = json.loads(args)
+    except Exception:
+        return args if isinstance(args, str) else str(args)
+    if not isinstance(d, dict):
+        return str(d)
+    # surface the most useful single field per tool, else compact JSON
+    for key in ("command", "query", "path", "url", "pattern", "code", "goal", "text", "expression"):
+        if key in d and isinstance(d[key], str) and d[key].strip():
+            return d[key]
+    return json.dumps(d, ensure_ascii=False)
+
+
+def _prior_preview(role, content, timestamp, tool=None):
+    """Compact, truncated preview of a prior-context message for the history lane.
+
+    Multimodal content is reduced to text; long strings clipped so the
+    accumulated prior-history payload stays small even on 200-message sessions.
+    """
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") == "text":
+                parts.append(str(p.get("text", "")))
+            elif isinstance(p, dict):
+                parts.append("[image]")
+        text = " ".join(parts)
+    else:
+        text = "" if content is None else str(content)
+    text = text.strip()
+    clipped = text[:240] + ("…" if len(text) > 240 else "")
+    return {
+        "role": role,            # user | assistant | tool_call | tool_result
+        "tool": tool,
+        "text": clipped,
+        "chars": len(text),
+        "timestamp": timestamp,
+    }
+
+
+def _take_snapshot(snapshots, i):
+    """Shape the i-th captured Honcho snapshot for the frontend, or None.
+
+    The snapshot list is the first-per-turn recall blocks in chronological
+    order, so the i-th turn gets the i-th snapshot. Returns None when this
+    turn has no captured recall (older sessions, capture flag off, or a turn
+    with no memory recall).
+    """
+    if i >= len(snapshots):
+        return None
+    s = snapshots[i]
+    if not s or not (s.get("honcho_block") or "").strip():
+        return None
+    return {
+        "block": s.get("honcho_block"),
+        "tokens": s.get("honcho_tokens"),
+        "total_input_tokens": s.get("total_input_tokens"),
+        "cache_read_tokens": s.get("cache_read_tokens"),
+        "cache_write_tokens": s.get("cache_write_tokens"),
+        "turn_id": s.get("turn_id"),
+        "api_call_index": s.get("api_call_index"),
+        "model": s.get("model"),
+    }
+
+
+def build_trace(session_id):
+    meta = load_session_meta(session_id)
+    if meta is None:
+        return None
+    messages = load_messages(session_id)
+    raw_turns = parse_turns(messages)
+    snapshots = load_prompt_snapshots(session_id)
+
+    turns = []
+    snap_i = 0
+    # Running record of every message rendered in PRIOR turns. By turn N, all
+    # of this is still in the model's context window (the transcript is re-sent
+    # each turn) — the per-turn view otherwise hides it, making each turn look
+    # like the model only saw the system prompt + the current message.
+    prior_msgs = []
+    for t in raw_turns:
+        u = t["user"]
+        # Snapshot the prior-history as it stood entering THIS turn.
+        prior_for_turn = {
+            "count": len(prior_msgs),
+            "messages": list(prior_msgs),  # shallow copy — frozen at this turn
+        }
+        # Build an ordered step list that preserves real interleaving:
+        #   assistant text  ->  tool call (with its result)  ->  more text ...
+        steps = []
+        pending_calls = {}   # call_id -> step index awaiting its result
+        n_calls = 0
+        final_text = None
+        final_reason = None
+        final_tokens = None
+
+        for m in t["msgs"]:
+            role = m.get("role")
+            if role == "assistant":
+                txt = m.get("content")
+                reasoning = m.get("reasoning") or m.get("reasoning_content")
+                if (txt and txt.strip()) or reasoning:
+                    steps.append({
+                        "kind": "assistant",
+                        "content": txt or "",
+                        "reasoning": reasoning,
+                        "token_count": m.get("token_count"),
+                        "finish_reason": m.get("finish_reason"),
+                    })
+                    if txt and txt.strip():
+                        final_text = txt
+                        final_reason = m.get("finish_reason")
+                        final_tokens = m.get("token_count")
+                for tc in _summarize_tool_calls(m):
+                    n_calls += 1
+                    idx = len(steps)
+                    steps.append({
+                        "kind": "tool_call",
+                        "name": tc["name"],
+                        "arguments": tc["arguments"],
+                        "command": _pretty_args(tc["name"], tc["arguments"]),
+                        "result": None,
+                    })
+                    if tc["call_id"]:
+                        pending_calls[tc["call_id"]] = idx
+            elif role == "tool":
+                cid = m.get("tool_call_id")
+                content = m.get("content")
+                name = m.get("tool_name")
+                if cid and cid in pending_calls:
+                    steps[pending_calls[cid]]["result"] = content
+                    if not steps[pending_calls[cid]].get("name"):
+                        steps[pending_calls[cid]]["name"] = name
+                    del pending_calls[cid]
+                else:
+                    # orphan result (no matching call captured) — show standalone
+                    steps.append({
+                        "kind": "tool_call", "name": name, "arguments": "",
+                        "command": "", "result": content,
+                    })
+
+        turns.append({
+            "user": None if u is None else {
+                "content": u.get("content"),
+                "token_count": u.get("token_count"),
+                "timestamp": u.get("timestamp"),
+            },
+            "steps": steps,
+            "honcho": _take_snapshot(snapshots, snap_i),
+            "prior": prior_for_turn,
+            "summary": {
+                "tool_calls": n_calls,
+                "final_text": final_text,
+                "final_reason": final_reason,
+                "final_tokens": final_tokens,
+            },
+        })
+        snap_i += 1
+
+        # Fold THIS turn's messages into the running prior-history so the NEXT
+        # turn can show "everything already in context." Compact previews only
+        # (role + truncated text + tool name) to keep the payload light.
+        if u is not None:
+            prior_msgs.append(_prior_preview("user", u.get("content"), u.get("timestamp")))
+        for m in t["msgs"]:
+            role = m.get("role")
+            if role == "assistant":
+                txt = m.get("content") or ""
+                tcs = _summarize_tool_calls(m)
+                if txt.strip():
+                    prior_msgs.append(_prior_preview("assistant", txt, m.get("timestamp")))
+                for tc in tcs:
+                    prior_msgs.append(_prior_preview(
+                        "tool_call", _pretty_args(tc["name"], tc["arguments"]),
+                        m.get("timestamp"), tool=tc["name"]))
+            elif role == "tool":
+                prior_msgs.append(_prior_preview(
+                    "tool_result", m.get("content"), m.get("timestamp"),
+                    tool=m.get("tool_name")))
+
+    # Session-level Honcho recall aggregate for the cost bar: how much
+    # memory-recall weight (in estimated tokens) was injected across the
+    # captured turns, and how many turns actually carried a recall block.
+    _hon_turns = [s for s in snapshots if (s.get("honcho_block") or "").strip()]
+    honcho_summary = {
+        "captured": bool(_hon_turns),
+        "turns": len(_hon_turns),
+        "total_tokens": sum((s.get("honcho_tokens") or 0) for s in _hon_turns),
+        "avg_tokens": (
+            round(sum((s.get("honcho_tokens") or 0) for s in _hon_turns) / len(_hon_turns))
+            if _hon_turns else 0
+        ),
+    }
+
+    return {
+        "session_id": session_id,
+        "meta": {
+            "title": meta.get("title"),
+            "model": meta.get("model"),
+            "platform": meta.get("source"),
+            "started_at": meta.get("started_at"),
+            "ended_at": meta.get("ended_at"),
+            "message_count": meta.get("message_count"),
+            "input_tokens": meta.get("input_tokens"),
+            "output_tokens": meta.get("output_tokens"),
+            "cache_read_tokens": meta.get("cache_read_tokens"),
+            "cache_write_tokens": meta.get("cache_write_tokens"),
+            "reasoning_tokens": meta.get("reasoning_tokens"),
+            "api_call_count": meta.get("api_call_count"),
+            "cost_usd": meta.get("estimated_cost_usd"),
+            "actual_cost_usd": meta.get("actual_cost_usd"),
+            "origin": _classify_origin(meta.get("source"), meta.get("parent_session_id")),
+            "parent_session_id": meta.get("parent_session_id"),
+            "parent_title": _lookup_title(meta.get("parent_session_id")),
+            "honcho": honcho_summary,
+        },
+        "system_prompt": meta.get("system_prompt") or "",
+        "turn_count": len(turns),
+        "turns": turns,
+    }
+
+
+def read_token():
+    try:
+        return TV_TOKEN.read_text().strip()
+    except Exception:
+        return ""
+
+
+def fetch_canonical_css():
+    """Proxy TV's active-theme canonical stylesheet, with a short cache."""
+    now = time.time()
+    if _CANON_CACHE["body"] and (now - _CANON_CACHE["ts"] < _CANON_TTL):
+        return _CANON_CACHE["body"]
+    try:
+        req = urllib.request.Request(f"{TV_BASE}/canonical/v1/styles.css")
+        with urllib.request.urlopen(req, timeout=4) as r:
+            body = r.read()
+        _CANON_CACHE["body"] = body
+        _CANON_CACHE["ts"] = now
+        return body
+    except Exception:
+        return _CANON_CACHE["body"] or b"/* canonical css unavailable */"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+
+        if path == "/":
+            try:
+                html = (Path(__file__).parent / "public" / "index.html").read_bytes()
+            except Exception as e:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(str(e).encode())
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self._cors()
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if path == "/sessions":
+            try:
+                self._json({"sessions": load_sessions()})
+            except Exception as e:
+                self._json({"error": str(e), "sessions": []}, 500)
+            return
+
+        if path.startswith("/trace/"):
+            sid = unquote(path[len("/trace/"):])
+            try:
+                trace = build_trace(sid)
+                if trace is None:
+                    self._json({"error": "session not found", "turns": []}, 404)
+                else:
+                    self._json(trace)
+            except Exception as e:
+                self._json({"error": str(e), "turns": []}, 500)
+            return
+
+        if path == "/token":
+            self._json({"token": read_token()})
+            return
+
+        if path == "/canonical.css":
+            body = fetch_canonical_css()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css; charset=utf-8")
+            self._cors()
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        # Proxy theme font files (Departure Mono etc.) — the canonical CSS
+        # references them via absolute /themes/... paths that would otherwise
+        # resolve against our origin and 404.
+        if path.startswith("/themes/"):
+            try:
+                with urllib.request.urlopen(f"{TV_BASE}{path}", timeout=4) as r:
+                    body = r.read()
+                    ctype = r.headers.get("Content-Type", "font/woff2")
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self._cors()
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                self.send_response(404)
+                self._cors()
+                self.end_headers()
+            return
+
+        if path == "/health":
+            self._json({"status": "ok", "port": PORT})
+            return
+
+        self.send_response(404)
+        self._cors()
+        self.end_headers()
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+
+def run():
+    print(f"Context Trace Viewer on http://{HOST}:{PORT}")
+    print(f"Reading from {STATE_DB}")
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    run()
