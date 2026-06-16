@@ -580,81 +580,6 @@ function splitSystemPrompt(sp){
   return sections;
 }
 
-// Split the captured Honcho <memory-context> recall block into its real
-// sub-sections so they're individually collapsible, like the system prompt.
-function splitHonchoBlock(block){
-  const markers = [
-    {name:'Session Summary', re:/## Session Summary/},
-    {name:'User Representation', re:/## User Representation/},
-    {name:'Deductive Observations', re:/## Deductive Observations/},
-    {name:'Inductive Observations', re:/## Inductive Observations/},
-    {name:'User Peer Card', re:/## User Peer Card/},
-    {name:'AI Self-Representation', re:/## AI Self-Representation/},
-    {name:'AI Identity Card', re:/## AI Identity Card/},
-  ];
-  let cuts = [{name:'Recall header', idx:0}];
-  for (const m of markers){
-    const mm = block.match(m.re);
-    if (mm && mm.index != null) cuts.push({name:m.name, idx:mm.index});
-  }
-  cuts.sort((a,b)=>a.idx-b.idx);
-  const seen = new Set();
-  cuts = cuts.filter(c=>{ if(seen.has(c.idx)) return false; seen.add(c.idx); return true; });
-  const sections = [];
-  for (let i=0;i<cuts.length;i++){
-    const start = cuts[i].idx;
-    const end = i+1<cuts.length ? cuts[i+1].idx : block.length;
-    const text = block.slice(start,end).trim();
-    if (text) sections.push({name:cuts[i].name, text});
-  }
-  return sections;
-}
-
-// The KEYSTONE lane: the exact <memory-context> recall payload that was
-// assembled and sent to the model on this turn's opening API call. Captured
-// to prompt_snapshots when trace.capture_honcho is on. Renders nothing when
-// this turn has no captured recall.
-function renderHonchoLayer(container, honcho){
-  if (!honcho || !honcho.block) return;
-  const tok = honcho.tokens != null ? honcho.tokens : null;
-  const wrap = makeLayer({
-    dot:'honcho', title:'Honcho recall (this turn)', tokens:null,
-    expanded:false, isHtml:true, body:'<div class="nested" id="honnest"></div>'
-  });
-  // True-ish token weight of the recall block (estimated from chars, but it's
-  // the isolated weight of what Honcho injected — the "what is memory costing
-  // me per turn" number). Marked est since no provider reports it standalone.
-  wrap.querySelector('.tokens') && wrap.querySelector('.tokens').remove();
-  const tokLabel = tok != null
-    ? `~${fmtNum(tok)} tok <span class="q">est</span> · ${honcho.block.length.toLocaleString()} chars`
-    : `${honcho.block.length.toLocaleString()} chars`;
-  wrap.querySelector('.layer-header .title').insertAdjacentHTML('beforeend',
-    `<span class="est-tok honcho-tok" style="margin-left:6px">${tokLabel}</span>`);
-  container.appendChild(wrap);
-  const nest = wrap.querySelector('#honnest');
-  // Provenance line: cache breakdown for the call this recall rode on.
-  const ci = honcho.api_call_index != null ? `call #${honcho.api_call_index}` : '';
-  const cw = honcho.cache_write_tokens ? `cache-write ${fmtNum(honcho.cache_write_tokens)}` : '';
-  const cr = honcho.cache_read_tokens ? `cache-read ${fmtNum(honcho.cache_read_tokens)}` : '';
-  const provBits = [ci, cw, cr].filter(Boolean).join(' · ');
-  nest.insertAdjacentHTML('beforeend',
-    `<div class="gap-note honcho-note"><b>Live recall — captured.</b> This is the
-     exact <code>&lt;memory-context&gt;</code> payload assembled at request time
-     and <b>appended to the end of this turn's <span class="role-badge r-user">user</span>
-     message</b> (<code>api_msg.content + "\\n\\n" + block</code>) — it is <b>not</b>
-     a system message and <b>not</b> its own message; it rides inside the user
-     role for this single call. It's injected into the user (not the system)
-     message on purpose: the system prompt is a byte-stable cached prefix, so
-     mutating it each turn would break prompt caching. It is also <b>not</b> part
-     of the persisted transcript (kept out so caching stays warm) — it lives in
-     <code>prompt_snapshots</code>.${provBits ? ' <span class="meta">'+provBits+'</span>' : ''}</div>`);
-  for (const sec of splitHonchoBlock(honcho.block)){
-    const sub = makeLayer({ title: sec.name, body: sec.text, expanded:false });
-    sub.classList.add('sub');
-    nest.appendChild(sub);
-  }
-}
-
 // API-call sub-stepper. Renders a row of numbered buttons (one per API call
 // in this turn) plus ←/→ arrows. Clicking selects a call; onPick(i) re-renders
 // the assembled lane for that call. Shows the selected call's payload size so
@@ -766,10 +691,10 @@ function renderInputBand(container, kind, msgs, opts){
 }
 
 // INPUT section: the FULL assembled payload for this call, banded into
-// cached / replayed / new. honchoForCall is the recall block that rode on this
-// call (only call 1 carries it) — rendered inside the NEW band so you see how
-// it's injected into the user message, exactly where it lives in the payload.
-function renderInputSection(container, call, honchoForCall){
+// cached / replayed / new. The live Honcho <memory-context> recall is NOT a
+// separate lane — it's appended to the end of the user message content, so it
+// shows raw inside the user message in the NEW band, exactly where it's sent.
+function renderInputSection(container, call){
   const msgs = (call && call.assembled) || [];
   if (!msgs.length){
     container.insertAdjacentHTML('beforeend',
@@ -821,15 +746,10 @@ function renderInputSection(container, call, honchoForCall){
   renderInputBand(body, 'cached',   cached,   {expanded:false, prevLabel});
   renderInputBand(body, 'replayed', replayed, {expanded:false, prevLabel});
   renderInputBand(body, 'new',      fresh,    {expanded:true,  prevLabel});
-
-  // If recall rode on this call (call 1), surface its split-out sections right
-  // under the NEW band — it's appended to the user message that's in `fresh`.
-  if (honchoForCall && honchoForCall.block){
-    const honWrap = document.createElement('div');
-    honWrap.className = 'in-group';
-    renderHonchoLayer(honWrap, honchoForCall);
-    body.appendChild(honWrap);
-  }
+  // NOTE: the live Honcho <memory-context> recall is NOT rendered as its own
+  // lane — it's appended verbatim to the END of this turn's user message
+  // content, so it already appears raw inside the user message in the NEW band
+  // above (exactly where it's sent). No separate collapsible: one source.
 }
 
 // OUTPUT section: what the model RETURNED on this call — text + reasoning +
@@ -991,9 +911,7 @@ function renderTurn(idx){
       });
     }
     const call = calls.length ? calls[selectedCall] : turn.honcho;
-    // Recall rides only on the turn's opening call (call 1 / index 0).
-    const honchoForCall = (selectedCall === 0) ? turn.honcho : null;
-    renderInputSection(rtHost, call, honchoForCall);
+    renderInputSection(rtHost, call);
     const rt = deriveRoundTrip(turn, selectedCall, calls);
     renderOutputSection(rtHost, rt.output);
     renderToolsSection(rtHost, rt.tools);
