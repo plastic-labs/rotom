@@ -451,6 +451,112 @@ def _msg_sig(role, text, tool_calls):
     return h.hexdigest()[:16]
 
 
+def _extract_tool_uses(m):
+    """Return a message's tool CALLS as a uniform list of
+    {call_id, name, args_raw} dicts, handling both wire formats:
+
+      * OpenAI: top-level ``tool_calls`` = [{id, function:{name, arguments}}]
+        (arguments is a JSON STRING).
+      * Anthropic: ``content`` is a list with {type:'tool_use', id, name, input}
+        blocks (input is a JSON OBJECT, so we re-serialize to a string to match
+        the OpenAI ``arguments`` convention the rest of the code expects).
+
+    Hermes currently snapshots its internal OpenAI-shaped ``api_messages`` (the
+    Anthropic block conversion happens downstream in the adapter, after capture),
+    so today every snapshot is the OpenAI shape. We handle the Anthropic shape
+    too so Rotom stays correct if it's ever fed native-Anthropic traces (e.g. a
+    future capture point, or an external collaborator's payloads)."""
+    out = []
+    tcs = m.get("tool_calls")
+    if isinstance(tcs, list) and tcs:
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            out.append({
+                "call_id": tc.get("id"),
+                "name": fn.get("name", "") or "",
+                "args_raw": fn.get("arguments", "") or "",
+            })
+        return out
+    # Anthropic: tool_use blocks inside content.
+    content = m.get("content")
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") in ("tool_use", "tool_call"):
+                inp = b.get("input")
+                if inp is None:
+                    inp = b.get("arguments")
+                if isinstance(inp, str):
+                    raw = inp
+                elif inp is None:
+                    raw = ""
+                else:
+                    raw = json.dumps(inp, ensure_ascii=False, default=str)
+                out.append({
+                    "call_id": b.get("id"),
+                    "name": b.get("name", "") or "",
+                    "args_raw": raw,
+                })
+    return out
+
+
+def _extract_tool_results(m):
+    """Return a message's tool RESULTS as a list of (call_id, result_text),
+    handling both wire formats:
+
+      * OpenAI: a whole message with role=='tool' and a top-level
+        ``tool_call_id`` — the message content IS the result.
+      * Anthropic: a role=='user' message whose ``content`` list carries
+        {type:'tool_result', tool_use_id, content} blocks (one user message can
+        bundle several results)."""
+    role = m.get("role")
+    if role == "tool":
+        cid = m.get("tool_call_id")
+        if cid:
+            return [(cid, _normalize_content(m.get("content")))]
+        return []
+    content = m.get("content")
+    results = []
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
+                cid = b.get("tool_use_id") or b.get("tool_call_id")
+                if cid:
+                    results.append((cid, _normalize_content(b.get("content"))))
+    return results
+
+
+def _effective_role(m):
+    """Normalize an Anthropic tool-result message (role=='user' carrying ONLY
+    tool_result blocks) to the logical role 'tool'.
+
+    This is load-bearing for turn alignment: Rotom keys a turn's number on the
+    count of user messages in its payload, and Anthropic delivers tool results
+    as role=='user'. Without this, those results would be miscounted as user
+    turns and shatter the turn numbering. OpenAI tool results are already
+    role=='tool', so they're unaffected. A user message that mixes real text
+    with tool_result blocks stays 'user' (it carries genuine user content)."""
+    role = m.get("role")
+    if role != "user":
+        return role
+    content = m.get("content")
+    if not isinstance(content, list) or not content:
+        return role
+    saw_tool_result = False
+    saw_other = False
+    for b in content:
+        if isinstance(b, dict) and b.get("type") == "tool_result":
+            saw_tool_result = True
+        elif isinstance(b, dict) and b.get("type") in ("text",) and (b.get("text") or "").strip():
+            saw_other = True
+        elif isinstance(b, str) and b.strip():
+            saw_other = True
+        elif isinstance(b, dict) and b.get("type") not in ("tool_result", "text"):
+            saw_other = True
+    return "tool" if (saw_tool_result and not saw_other) else role
+
+
 def _parse_assembled(assembled_json):
     """Parse the stored assembled_prompt JSON (the api_messages array as sent)
     into a list the frontend can render: one entry per message with role,
@@ -470,62 +576,64 @@ def _parse_assembled(assembled_json):
         return None, 0
     msgs = []
     total = 0
-    # First pass: map tool_call_id -> result text, so an assistant's tool calls
-    # can carry their paired result (the matching role=tool message's content).
-    # The pairing key is the OpenAI/Anthropic call id: assistant tool_calls[i].id
-    # == the later tool message's tool_call_id.
+    # First pass: map call_id -> result text, so an assistant's tool calls can
+    # carry their paired result. Format-agnostic: OpenAI delivers results as a
+    # role=='tool' message keyed by tool_call_id; Anthropic bundles them as
+    # tool_result blocks inside a role=='user' message keyed by tool_use_id.
+    # _extract_tool_results handles both and returns (call_id, text) pairs.
     results_by_id = {}
     for m in arr:
-        if isinstance(m, dict) and m.get("role") == "tool":
-            cid = m.get("tool_call_id")
-            if cid:
-                results_by_id[cid] = _normalize_content(m.get("content"))
+        if isinstance(m, dict):
+            for cid, rtext in _extract_tool_results(m):
+                results_by_id[cid] = rtext
     for m in arr:
         if not isinstance(m, dict):
             continue
-        role = m.get("role")
+        # Logical role — an Anthropic role=='user' message that carries ONLY
+        # tool_result blocks is really a tool turn; normalize so user-message
+        # counting (turn alignment) and the tool-stub UI treat it correctly.
+        role = _effective_role(m)
         content_text = _normalize_content(m.get("content"))
         text = content_text
-        # assistant tool_calls (OpenAI-style) live alongside content. Keep them
-        # STRUCTURED so the frontend can render args readably and weight the
-        # heavy ones (e.g. a write_file `content` field). We still fold a
-        # flattened form into `text` for the verbatim/back-compat view.
+        # Tool calls this message makes, in EITHER wire format (OpenAI top-level
+        # tool_calls, or Anthropic tool_use content blocks). Kept STRUCTURED so
+        # the frontend can render args readably and weight the heavy ones (e.g.
+        # a write_file `content` field). We also fold a flattened form into
+        # `text` for the verbatim/back-compat view.
         tool_calls = []
-        tcs = m.get("tool_calls")
-        if tcs and isinstance(tcs, list):
-            extra = []
-            for tc in tcs:
-                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
-                name = fn.get("name", "") or ""
-                raw = fn.get("arguments", "") or ""
-                cid = tc.get("id") if isinstance(tc, dict) else None
-                tool_calls.append({
-                    "call_id": cid,
-                    "name": name,
-                    "args_raw": raw,
-                    "args_pretty": _pretty_args(name, raw),
-                    "args_fields": _arg_fields(raw),
-                    "chars": len(raw),
-                    # Paired result content (the matching role=tool message), so
-                    # the card can show args + result in one box. None if the
-                    # result isn't in this payload (e.g. the call's result hadn't
-                    # returned yet on this API call).
-                    "result": results_by_id.get(cid),
-                    "result_id": cid,
-                })
-                extra.append(f"[tool_call {name}] {raw}")
-            if extra:
-                text = (text + "\n" + "\n".join(extra)).strip() if text else "\n".join(extra)
+        extra = []
+        for tu in _extract_tool_uses(m):
+            name = tu["name"]
+            raw = tu["args_raw"]
+            cid = tu["call_id"]
+            tool_calls.append({
+                "call_id": cid,
+                "name": name,
+                "args_raw": raw,
+                "args_pretty": _pretty_args(name, raw),
+                "args_fields": _arg_fields(raw),
+                "chars": len(raw),
+                # Paired result content, so the card can show args + result in
+                # one box. None if the result isn't in this payload yet.
+                "result": results_by_id.get(cid),
+                "result_id": cid,
+            })
+            extra.append(f"[tool_call {name}] {raw}")
+        if extra:
+            text = (text + "\n" + "\n".join(extra)).strip() if text else "\n".join(extra)
         compacted = any(mark in (text or "") for mark in _COMPACTION_MARKERS)
         total += len(text)
+        # The call id(s) this message ANSWERS (if any) — lets the frontend stub
+        # the standalone result entry once it's shown inside the assistant card.
+        # OpenAI: the single tool_call_id; Anthropic: the first tool_result id.
+        answered = _extract_tool_results(m)
+        answered_id = answered[0][0] if answered else None
         msgs.append({
             "role": role,
             "text": text,
             "content_text": content_text,
             "chars": len(text),
-            # For role=tool messages, the call id they answer — lets the frontend
-            # suppress the standalone result entry once it's shown in the card.
-            "tool_call_id": m.get("tool_call_id") if role == "tool" else None,
+            "tool_call_id": answered_id,
             "tool_calls": tool_calls,
             # Diff signature ignores the transient Honcho recall block so a user
             # message keeps a stable identity across turns (it's stripped once
