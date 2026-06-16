@@ -216,10 +216,8 @@
     }
     .rt-section.rt-input  { border-left: 3px solid var(--user); }
     .rt-section.rt-output { border-left: 3px solid var(--assist); }
-    .rt-section.rt-tools  { border-left: 3px solid var(--tool); }
     .rt-input  > .rt-head { color: var(--user); }
     .rt-output > .rt-head { color: var(--assist); }
-    .rt-tools  > .rt-head { color: var(--tool); }
     .rt-head .rt-arrow { font-weight: 700; opacity: .8; }
     .rt-head .rt-meta { margin-left: auto; color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 10px; }
     .rt-head.rt-toggle { cursor: pointer; user-select: none; }
@@ -842,37 +840,63 @@ function renderInputSection(container, call){
 // finish_reason. This is NOT in the assembled payload (that's input-only); it's
 // the unique content the old narrative carried. `out` is {content, reasoning,
 // finish_reason} derived from the assistant frame this call produced.
-function renderOutputSection(container, out){
+// OUTPUT section: what the model RETURNED on this call — text + reasoning +
+// finish_reason, AND the tool calls it emitted (args -> result), bundled under
+// the assistant dropdown exactly like an INPUT assistant message. This mirrors
+// the input side: one assistant box that carries its prose and its tool cards.
+// `out` is {content, reasoning, finish_reason}; `tools` is [{name, fields, result}].
+function renderOutputSection(container, out, tools){
+  tools = tools || [];
   const sec = document.createElement('div');
   sec.className = 'rt-section rt-output';
   const fr = out && out.finish_reason ? ` · ${esc(out.finish_reason)}` : '';
-  const tok = out ? estTok((out.content||'') + (out.reasoning||'')) : 0;
+  const textTok = out ? estTok((out.content||'') + (out.reasoning||'')) : 0;
+  const toolTok = tools.reduce((a,t)=> a + (t.fields||[]).reduce((b,f)=>b+Math.round((f.chars||0)/4),0) + estTok(t.result), 0);
+  const tok = textTok + toolTok;
   sec.innerHTML = `<div class="rt-head"><span class="rt-arrow">←</span> OUTPUT — model response${fr ? '<span style="opacity:.7;text-transform:none;letter-spacing:0;font-weight:400"> '+fr+'</span>' : ''}
     <span class="rt-meta">~${fmtNum(tok)} tok est</span></div>`;
   const body = document.createElement('div'); body.className = 'rt-body';
-  if (!out || (!(out.content||'').trim() && !out.reasoning)){
-    body.innerHTML = '<div class="rt-empty">No text returned — the model emitted tool calls only on this call.</div>';
-  } else {
-    let html = '';
-    if (out.reasoning) html += `<div class="reason">Reasoning:\n${esc(out.reasoning)}</div>\n\n`;
-    if ((out.content||'').trim()) html += esc(out.content);
-    const lyr = makeLayer({ dot:'assist', title:'Assistant', body: html, expanded:false, isHtml:true, role:'assistant' });
-    body.appendChild(lyr);
+
+  const hasText = out && ((out.content||'').trim() || out.reasoning);
+  const hasTools = tools.length > 0;
+  if (!hasText && !hasTools){
+    body.innerHTML = '<div class="rt-empty">No text or tool calls returned on this call.</div>';
+    sec.appendChild(body);
+    container.appendChild(sec);
+    return;
   }
+  // Build the assistant dropdown body: prose/reasoning first, then a card per
+  // tool call (args + paired result in one box) — same markup as the INPUT side.
+  let html = '';
+  if (out && out.reasoning) html += `<div class="reason">Reasoning:\n${esc(out.reasoning)}</div>\n\n`;
+  if (out && (out.content||'').trim()) html += `<div class="msg-lead">${esc(out.content)}</div>`;
+  tools.forEach((t, i) => {
+    html += `<div class="tool-card">${toolCardHtml(t.name, t.fields, i+1, {showResult:true, result:t.result})}</div>`;
+  });
+  const lyr = makeLayer({ dot:'assist', title:'Assistant', body: html, expanded:false, isHtml:true, role:'assistant' });
+  // Badge the dropdown title with the tool-call count (matches INPUT assistant
+  // messages) so a tool-calling response is visible without expanding it.
+  if (hasTools){
+    const t = lyr.querySelector('.layer-header .title');
+    if (t){
+      const names = tools.map(tc => tc.name).filter(Boolean).join(', ');
+      const roleBadge = t.querySelector('.role-badge');
+      const badge = `<span class="tc-badge" title="${esc(names)}">⚒ ${tools.length} tool call${tools.length===1?'':'s'}</span>`;
+      if (roleBadge) roleBadge.insertAdjacentHTML('afterend', ' ' + badge);
+      else t.insertAdjacentHTML('beforeend', ' ' + badge);
+    }
+  }
+  body.appendChild(lyr);
   sec.appendChild(body);
   container.appendChild(sec);
 }
 
-// TOOLS section: each tool call this round-trip made, with its arguments
-// pretty-printed per-key (the real INPUT TO THE TOOL — the named gap) paired
-// with its result. Heavy fields (e.g. write_file `content`) are token-weighted
-// and flagged as replaying every subsequent call. `tools` is an array of
-// {name, fields:[{key,value,chars,is_str}], result}.
 // Shared tool-call card markup. One source of truth for how a tool call looks,
-// used by both the TOOLS section (args + result back) and the INPUT band's
-// assistant messages (args only — the result returns as a separate tool message
-// and is shown in TOOLS). `fields` is the per-key arg breakdown
-// ({key,value,chars,is_str}); pass result + showResult to append the result row.
+// used by both the OUTPUT section (the assistant's tool calls bundled under its
+// dropdown) and the INPUT band's assistant messages. Renders the per-key arg
+// fields (the real input to the tool — token-weighted, heavy fields flagged as
+// replaying every subsequent call) plus, when showResult is set, the paired
+// result in the same box. `fields` is [{key,value,chars,is_str}].
 function toolCardHtml(name, fields, n, opts){
   opts = opts || {};
   fields = fields || [];
@@ -901,26 +925,6 @@ function toolCardHtml(name, fields, n, opts){
       ${fieldsHtml}
       ${resultHtml}
     </div>`;
-}
-
-function renderToolsSection(container, tools){
-  const sec = document.createElement('div');
-  sec.className = 'rt-section rt-tools';
-  sec.innerHTML = `<div class="rt-head"><span class="rt-arrow">⇄</span> TOOLS — args in → result back
-    <span class="rt-meta">${tools.length} call${tools.length===1?'':'s'}</span></div>`;
-  const body = document.createElement('div'); body.className = 'rt-body';
-  if (!tools.length){
-    body.innerHTML = '<div class="rt-empty">No tool calls on this round-trip — the model returned a final answer.</div>';
-  } else {
-    tools.forEach((tc, i) => {
-      const card = document.createElement('div');
-      card.className = 'tool-card';
-      card.innerHTML = toolCardHtml(tc.name, tc.fields, i+1, {showResult:true, result:tc.result});
-      body.appendChild(card);
-    });
-  }
-  sec.appendChild(body);
-  container.appendChild(sec);
 }
 
 function renderOriginBanner(container){
@@ -1015,8 +1019,10 @@ function renderTurn(idx){
     const call = calls.length ? calls[selectedCall] : turn.honcho;
     renderInputSection(rtHost, call);
     const rt = deriveRoundTrip(turn, selectedCall, calls);
-    renderOutputSection(rtHost, rt.output);
-    renderToolsSection(rtHost, rt.tools);
+    // OUTPUT now bundles the model's response + its tool calls (args→result)
+    // under one assistant dropdown, mirroring the INPUT side. The standalone
+    // TOOLS section was folded in here.
+    renderOutputSection(rtHost, rt.output, rt.tools);
   };
   renderCall();
 
