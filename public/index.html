@@ -222,6 +222,10 @@
     .rt-tools  > .rt-head { color: var(--tool); }
     .rt-head .rt-arrow { font-weight: 700; opacity: .8; }
     .rt-head .rt-meta { margin-left: auto; color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 10px; }
+    .rt-head.rt-toggle { cursor: pointer; user-select: none; }
+    .rt-head.rt-toggle:hover { background: var(--accent-soft); }
+    .rt-head .caret { color: var(--muted); width: 10px; display: inline-block; font-weight: 400; }
+    .rt-section.collapsed .rt-collapse-body { display: none; }
     .rt-body { padding: 8px 12px 10px; }
     .rt-body > .layer:last-child { margin-bottom: 4px; }
     .rt-empty { padding: 9px 13px; color: var(--muted); font-size: 11px; font-style: italic; }
@@ -686,7 +690,14 @@ function renderInputBand(container, kind, msgs, opts){
   container.appendChild(lbl);
   const grp = document.createElement('div');
   grp.className = 'in-group';
-  msgs.forEach(m => grp.appendChild(makeMsgEntry(m, m._n, opts.expanded)));
+  msgs.forEach(m => {
+    // In the NEW band, expand the genuinely-new payload content (user message
+    // with its appended recall, tool results) but keep ASSISTANT messages
+    // collapsed — their content is the raw [tool_call ...] dump that OUTPUT and
+    // the prettified TOOLS section render cleanly below. No raw duplicate open.
+    const exp = opts.expanded && m.role !== 'assistant';
+    grp.appendChild(makeMsgEntry(m, m._n, exp));
+  });
   container.appendChild(grp);
 }
 
@@ -706,24 +717,32 @@ function renderInputSection(container, call){
   const totalTok = Math.round(totalChars/4);
 
   const sec = document.createElement('div');
-  sec.className = 'rt-section rt-input';
-  sec.innerHTML = `<div class="rt-head"><span class="rt-arrow">→</span> INPUT — sent to the model
+  sec.className = 'rt-section rt-input collapsed';
+  // The INPUT header is a toggle — the section starts COLLAPSED so OUTPUT and
+  // the prettified TOOLS are what you land on. Click to audit the raw payload.
+  sec.innerHTML = `<div class="rt-head rt-toggle"><span class="caret">▶</span>
+    <span class="rt-arrow">→</span> INPUT — sent to the model
     <span class="rt-meta">${msgs.length} msgs · ~${fmtNum(totalTok)} tok est · ${totalChars.toLocaleString()} ch</span></div>`;
-  const body = document.createElement('div'); body.className = 'rt-body';
-  sec.appendChild(body);
   container.appendChild(sec);
 
-  // Compaction badge: this call's prefix was rewritten by the context
-  // compressor (the "what influenced this response" signal — if the model
-  // went sideways here, the summary may have eaten something it needed).
+  // Compaction badge lives OUTSIDE the collapsible body — it's the "something
+  // happened here" signal and must show even when INPUT is folded.
   if (call.compacted){
-    body.insertAdjacentHTML('beforeend',
+    sec.insertAdjacentHTML('beforeend',
       `<div class="compaction-badge"><b>⟲ Context compaction landed on this call.</b>
        The prior transcript was rewritten into a structured summary by the
        context compressor — so nothing below is "replayed unchanged" this call;
        it's all shown. If the model's response reads oddly from here, the
        summary may have dropped context an earlier message carried.</div>`);
   }
+
+  const body = document.createElement('div'); body.className = 'rt-body rt-collapse-body';
+  sec.appendChild(body);
+  const head = sec.querySelector('.rt-toggle');
+  head.onclick = () => {
+    sec.classList.toggle('collapsed');
+    head.querySelector('.caret').textContent = sec.classList.contains('collapsed') ? '▶' : '▼';
+  };
 
   // Band the messages. Cached = the system prefix (msg 1, always seen_in_prev
   // on call 2+, but on call 1 it's "new" along with everything). Replayed =
