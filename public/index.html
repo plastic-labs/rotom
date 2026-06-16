@@ -86,6 +86,29 @@
     .session-item { padding: 9px 16px; border-bottom: 1px solid var(--border-soft); cursor: pointer; transition: background .12s; }
     .session-item:hover { background: var(--accent-soft); }
     .session-item.active { background: var(--accent-soft); border-left: 2px solid var(--accent); padding-left: 14px; }
+    /* pin affordance: lives top-right of each row, ghosted until hover/pinned */
+    .session-item { position: relative; }
+    .session-item .session-name { padding-right: 22px; }
+    .pin-btn {
+      position: absolute; top: 7px; right: 9px;
+      width: 20px; height: 20px; padding: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: transparent; border: none; border-radius: 5px;
+      color: var(--muted); cursor: pointer; opacity: 0;
+      transition: opacity .12s, color .12s, background .12s;
+    }
+    .session-item:hover .pin-btn { opacity: .55; }
+    .pin-btn:hover { opacity: 1; color: var(--accent); background: var(--accent-soft); }
+    .pin-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; }
+    .session-item.pinned .pin-btn { opacity: 1; color: var(--accent); }
+    .session-item.pinned .pin-btn svg { fill: currentColor; }
+    /* divider between the pinned group and the rest of the list */
+    .list-divider {
+      font-size: 9px; letter-spacing: .6px; text-transform: uppercase;
+      color: var(--muted); padding: 8px 16px 5px; opacity: .7;
+      border-bottom: 1px solid var(--border-soft); display: flex; gap: 6px; align-items: center;
+    }
+    .list-divider .dvr { flex: 1; height: 1px; background: var(--border-soft); }
     .session-name { font-weight: 500; font-size: 12px; word-break: break-word; }
     .session-sub { font-size: 10px; color: var(--muted); margin-top: 3px; display: flex; gap: 8px; flex-wrap: wrap; }
     .pill { color: var(--accent); opacity: .8; }
@@ -788,37 +811,91 @@ function renderTurn(idx){
   writeHash();
 }
 
+// ---- pinned sessions: user-local UI preference, persisted in localStorage ----
+// Pins are NOT session data — the backend is read-only against the live
+// state.db and we don't write there. Same pattern as the dark/light toggle.
+const PIN_KEY = 'ctxtrace-pins';
+function loadPins(){
+  try { const a = JSON.parse(localStorage.getItem(PIN_KEY) || '[]'); return new Set(Array.isArray(a)?a:[]); }
+  catch(e){ return new Set(); }
+}
+function savePins(set){ try { localStorage.setItem(PIN_KEY, JSON.stringify([...set])); } catch(e){} }
+let pinnedSet = loadPins();
+function isPinned(sid){ return pinnedSet.has(sid); }
+function togglePin(sid){
+  if (pinnedSet.has(sid)) pinnedSet.delete(sid); else pinnedSet.add(sid);
+  savePins(pinnedSet);
+}
+const PIN_SVG = `<svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5M9 3h6l-1 7 3 3v1H7v-1l3-3-1-7z"/></svg>`;
+
+function sessionRow(s, select){
+  const item = document.createElement('div');
+  item.className = 'session-item o-' + (s.origin || 'user') + (isPinned(s.session_id) ? ' pinned' : '');
+  item.dataset.sid = s.session_id;
+  const date = s.started_at ? new Date(toMillis(s.started_at)).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
+  const originLabel = {user:'you', subagent:'subagent', cron:'cron', cli:'one-shot', acp:'acp'}[s.origin] || s.origin || 'you';
+  const originBadge = `<span class="origin-badge origin-${s.origin||'user'}">${originLabel}</span>`;
+  item.innerHTML = `<button class="pin-btn" title="${isPinned(s.session_id)?'Unpin':'Pin to top'}">${PIN_SVG}</button>
+    <div class="session-name">${esc(s.display_name)}</div>
+    <div class="session-sub">
+      ${originBadge}
+      <span>${date}</span>
+      <span class="pill">${s.message_count} msgs</span>
+      <span class="pill">${(s.input_tokens||0).toLocaleString()} in</span>
+      ${s.model?`<span>${esc(s.model.split('/').pop())}</span>`:''}
+    </div>`;
+  item.onclick = () => { select.value = s.session_id; selectSession(s.session_id); };
+  const pinBtn = item.querySelector('.pin-btn');
+  pinBtn.onclick = (e) => {
+    e.stopPropagation();              // don't select the session when pinning
+    togglePin(s.session_id);
+    loadSessions();                   // re-render so it jumps to / from the pinned group
+  };
+  return item;
+}
+
 async function loadSessions(){
   const res = await fetch(`${API}/sessions`);
   const data = await res.json();
   const select = document.getElementById('session-select');
   const list = document.getElementById('session-list');
+  const sessions = data.sessions || [];
+  // drop pins whose session no longer appears in the list (stale handles)
+  const live = new Set(sessions.map(s => s.session_id));
+  let changed = false;
+  for (const sid of [...pinnedSet]) if (!live.has(sid)) { pinnedSet.delete(sid); changed = true; }
+  if (changed) savePins(pinnedSet);
+
   select.innerHTML = '<option value="">Select session…</option>';
   list.innerHTML = '';
-  (data.sessions||[]).forEach(s => {
+
+  const pinned = sessions.filter(s => isPinned(s.session_id));
+  const rest   = sessions.filter(s => !isPinned(s.session_id));
+
+  // dropdown: pinned float to the top with a 📌 marker so they're findable there too
+  [...pinned, ...rest].forEach(s => {
     const opt = document.createElement('option');
     opt.value = s.session_id;
-    opt.textContent = `${s.display_name}  ·  ${s.message_count} msgs`;
+    opt.textContent = `${isPinned(s.session_id)?'📌 ':''}${s.display_name}  ·  ${s.message_count} msgs`;
     select.appendChild(opt);
-
-    const item = document.createElement('div');
-    item.className = 'session-item o-' + (s.origin || 'user');
-    item.dataset.sid = s.session_id;
-    const date = s.started_at ? new Date(toMillis(s.started_at)).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
-    const originLabel = {user:'you', subagent:'subagent', cron:'cron', cli:'one-shot', acp:'acp'}[s.origin] || s.origin || 'you';
-    const originBadge = `<span class="origin-badge origin-${s.origin||'user'}">${originLabel}</span>`;
-    item.innerHTML = `<div class="session-name">${esc(s.display_name)}</div>
-      <div class="session-sub">
-        ${originBadge}
-        <span>${date}</span>
-        <span class="pill">${s.message_count} msgs</span>
-        <span class="pill">${(s.input_tokens||0).toLocaleString()} in</span>
-        ${s.model?`<span>${esc(s.model.split('/').pop())}</span>`:''}
-      </div>`;
-    item.onclick = () => { select.value = s.session_id; selectSession(s.session_id); };
-    list.appendChild(item);
   });
-  document.getElementById('status').textContent = `${(data.sessions||[]).length} sessions`;
+
+  function divider(label){
+    const d = document.createElement('div');
+    d.className = 'list-divider';
+    d.innerHTML = `<span>${label}</span><span class="dvr"></span>`;
+    list.appendChild(d);
+  }
+  if (pinned.length){
+    divider(`Pinned · ${pinned.length}`);
+    pinned.forEach(s => list.appendChild(sessionRow(s, select)));
+    divider('All sessions');
+  }
+  rest.forEach(s => list.appendChild(sessionRow(s, select)));
+
+  // keep the active row highlighted across a re-render (e.g. after pinning)
+  if (currentTrace) highlight(currentTrace.session_id);
+  document.getElementById('status').textContent = `${sessions.length} sessions${pinned.length?` · ${pinned.length} pinned`:''}`;
 }
 
 function highlight(sid){
