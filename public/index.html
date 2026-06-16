@@ -291,6 +291,8 @@
     }
     /* assistant plain text shown above its tool cards in the INPUT band */
     .msg-lead { white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
+    /* one-line stub for a tool result already shown in a card above */
+    .paired-stub { color: var(--muted); font-size: 11px; font-style: italic; opacity: .8; }
 
     /* API-call sub-stepper: within one user-turn Hermes makes N API calls
        (one per model round-trip / tool result). Each is a distinct payload
@@ -638,16 +640,20 @@ function renderCallStepper(container, calls, selected, onPick){
 // The system message gets its body split into labeled sub-sections (Persona /
 // Memory / User Profile / Skills / Session Context) so expanding the cached
 // prefix gives you navigable sections, not a 30KB wall.
-function makeMsgEntry(m, n, expanded){
+function makeMsgEntry(m, n, expanded, pairedIds){
   const roleDot = {system:'sys', user:'user', assistant:'assist', tool:'tool'};
   const dot = roleDot[m.role] || 'sys';
   const rcls = {system:'r-system', user:'r-user', assistant:'r-assist', tool:'r-tool'}[m.role] || '';
   const isSys = m.role === 'system' && (m.text||'').length > 400;
   // Assistant messages that emitted tool calls: render those calls as the same
-  // pretty arg cards the TOOLS section uses (args-only here — the result comes
-  // back as its own tool message). Beats dumping the raw [tool_call …] JSON.
+  // pretty arg cards the TOOLS section uses, args + paired result in one box.
   const tcs = (m.role === 'assistant' && Array.isArray(m.tool_calls)) ? m.tool_calls : [];
   const hasCards = tcs.length > 0;
+  // A role=tool message whose result is already shown inside an assistant card
+  // above (same payload) — render a one-line stub instead of duplicating the
+  // full result. The message is still PRESENT (faithful to the payload), just
+  // not a second copy of the text.
+  const isPairedResult = m.role === 'tool' && m.tool_call_id && pairedIds && pairedIds.has(m.tool_call_id);
   let bodyHtml;
   if (isSys){
     bodyHtml = '<div class="nested sysnest"></div>';
@@ -657,16 +663,18 @@ function makeMsgEntry(m, n, expanded){
     const lead = (m.content_text || '').trim();
     let html = lead ? `<div class="msg-lead">${esc(lead)}</div>` : '';
     tcs.forEach((tc, i) => {
-      html += `<div class="tool-card">${toolCardHtml(tc.name, tc.args_fields, i+1, {showResult:false})}</div>`;
+      html += `<div class="tool-card">${toolCardHtml(tc.name, tc.args_fields, i+1, {showResult:true, result:tc.result})}</div>`;
     });
     bodyHtml = html;
+  } else if (isPairedResult){
+    bodyHtml = `<div class="paired-stub">↑ result shown in the tool card above (paired by call id). Kept here because it's a real message in the payload.</div>`;
   } else {
     bodyHtml = m.text || '<span class="meta">(empty)</span>';
   }
   const sub = makeLayer({
     dot, title:`${n}. ${esc(m.role || '?')}`,
     body: bodyHtml,
-    expanded: !!expanded, isHtml: isSys || hasCards
+    expanded: !!expanded, isHtml: isSys || hasCards || isPairedResult
   });
   sub.classList.add('sub');
   const t = sub.querySelector('.layer-header .title');
@@ -714,10 +722,10 @@ function renderInputBand(container, kind, msgs, opts){
   grp.className = 'in-group';
   msgs.forEach(m => {
     // Every band starts collapsed by default (opts.expanded is false). Assistant
-    // messages now render their tool calls as the same pretty arg cards the TOOLS
-    // section uses (see makeMsgEntry), so there's no raw [tool_call …] dump left
-    // to special-case.
-    grp.appendChild(makeMsgEntry(m, m._n, opts.expanded));
+    // messages render their tool calls as pretty arg cards (args + paired result
+    // in one box). The matching role=tool message is stubbed (opts.pairedIds) so
+    // the result isn't shown twice.
+    grp.appendChild(makeMsgEntry(m, m._n, opts.expanded, opts.pairedIds));
   });
   container.appendChild(grp);
 }
@@ -782,10 +790,22 @@ function renderInputSection(container, call){
   if (!cached.length && fresh.length && fresh[0].role === 'system' && fresh[0]._n === 1){
     cached.push(fresh.shift());
   }
+  // Tool-call ids whose result is shown inside an assistant card this payload
+  // (the card renders args + result together). The matching role=tool message
+  // is then stubbed so the result text isn't duplicated. Only pair when the
+  // result is actually present in THIS payload (tc.result != null).
+  const pairedIds = new Set();
+  msgs.forEach(m => {
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls)){
+      m.tool_calls.forEach(tc => {
+        if (tc && tc.call_id && tc.result != null) pairedIds.add(tc.call_id);
+      });
+    }
+  });
   const prevLabel = call.prev_index != null ? call.prev_index + 1 : null;
-  renderInputBand(body, 'cached',   cached,   {expanded:false, prevLabel});
-  renderInputBand(body, 'replayed', replayed, {expanded:false, prevLabel});
-  renderInputBand(body, 'new',      fresh,    {expanded:false, prevLabel});
+  renderInputBand(body, 'cached',   cached,   {expanded:false, prevLabel, pairedIds});
+  renderInputBand(body, 'replayed', replayed, {expanded:false, prevLabel, pairedIds});
+  renderInputBand(body, 'new',      fresh,    {expanded:false, prevLabel, pairedIds});
   // NOTE: the live Honcho <memory-context> recall is NOT rendered as its own
   // lane — it's appended verbatim to the END of this turn's user message
   // content, so it already appears raw inside the user message in the NEW band

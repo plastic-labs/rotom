@@ -454,6 +454,16 @@ def _parse_assembled(assembled_json):
         return None, 0
     msgs = []
     total = 0
+    # First pass: map tool_call_id -> result text, so an assistant's tool calls
+    # can carry their paired result (the matching role=tool message's content).
+    # The pairing key is the OpenAI/Anthropic call id: assistant tool_calls[i].id
+    # == the later tool message's tool_call_id.
+    results_by_id = {}
+    for m in arr:
+        if isinstance(m, dict) and m.get("role") == "tool":
+            cid = m.get("tool_call_id")
+            if cid:
+                results_by_id[cid] = _normalize_content(m.get("content"))
     for m in arr:
         if not isinstance(m, dict):
             continue
@@ -472,12 +482,20 @@ def _parse_assembled(assembled_json):
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
                 name = fn.get("name", "") or ""
                 raw = fn.get("arguments", "") or ""
+                cid = tc.get("id") if isinstance(tc, dict) else None
                 tool_calls.append({
+                    "call_id": cid,
                     "name": name,
                     "args_raw": raw,
                     "args_pretty": _pretty_args(name, raw),
                     "args_fields": _arg_fields(raw),
                     "chars": len(raw),
+                    # Paired result content (the matching role=tool message), so
+                    # the card can show args + result in one box. None if the
+                    # result isn't in this payload (e.g. the call's result hadn't
+                    # returned yet on this API call).
+                    "result": results_by_id.get(cid),
+                    "result_id": cid,
                 })
                 extra.append(f"[tool_call {name}] {raw}")
             if extra:
@@ -489,6 +507,9 @@ def _parse_assembled(assembled_json):
             "text": text,
             "content_text": content_text,
             "chars": len(text),
+            # For role=tool messages, the call id they answer — lets the frontend
+            # suppress the standalone result entry once it's shown in the card.
+            "tool_call_id": m.get("tool_call_id") if role == "tool" else None,
             "tool_calls": tool_calls,
             "sig": _msg_sig(role, content_text, tool_calls),
             "compacted": compacted,
