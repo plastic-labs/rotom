@@ -289,6 +289,8 @@
       white-space: pre-wrap; word-break: break-word; font-size: 11.5px;
       max-height: 320px; overflow-y: auto;
     }
+    /* assistant plain text shown above its tool cards in the INPUT band */
+    .msg-lead { white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
 
     /* API-call sub-stepper: within one user-turn Hermes makes N API calls
        (one per model round-trip / tool result). Each is a distinct payload
@@ -641,10 +643,30 @@ function makeMsgEntry(m, n, expanded){
   const dot = roleDot[m.role] || 'sys';
   const rcls = {system:'r-system', user:'r-user', assistant:'r-assist', tool:'r-tool'}[m.role] || '';
   const isSys = m.role === 'system' && (m.text||'').length > 400;
+  // Assistant messages that emitted tool calls: render those calls as the same
+  // pretty arg cards the TOOLS section uses (args-only here — the result comes
+  // back as its own tool message). Beats dumping the raw [tool_call …] JSON.
+  const tcs = (m.role === 'assistant' && Array.isArray(m.tool_calls)) ? m.tool_calls : [];
+  const hasCards = tcs.length > 0;
+  let bodyHtml;
+  if (isSys){
+    bodyHtml = '<div class="nested sysnest"></div>';
+  } else if (hasCards){
+    // Any plain assistant text (the part before the [tool_call …] dump) shown
+    // first, then a card per call. `args_fields` matches the TOOLS `fields` shape.
+    const lead = (m.content_text || '').trim();
+    let html = lead ? `<div class="msg-lead">${esc(lead)}</div>` : '';
+    tcs.forEach((tc, i) => {
+      html += `<div class="tool-card">${toolCardHtml(tc.name, tc.args_fields, i+1, {showResult:false})}</div>`;
+    });
+    bodyHtml = html;
+  } else {
+    bodyHtml = m.text || '<span class="meta">(empty)</span>';
+  }
   const sub = makeLayer({
     dot, title:`${n}. ${esc(m.role || '?')}`,
-    body: isSys ? '<div class="nested sysnest"></div>' : (m.text || '<span class="meta">(empty)</span>'),
-    expanded: !!expanded, isHtml: isSys
+    body: bodyHtml,
+    expanded: !!expanded, isHtml: isSys || hasCards
   });
   sub.classList.add('sub');
   const t = sub.querySelector('.layer-header .title');
@@ -691,12 +713,11 @@ function renderInputBand(container, kind, msgs, opts){
   const grp = document.createElement('div');
   grp.className = 'in-group';
   msgs.forEach(m => {
-    // In the NEW band, expand the genuinely-new payload content (user message
-    // with its appended recall, tool results) but keep ASSISTANT messages
-    // collapsed — their content is the raw [tool_call ...] dump that OUTPUT and
-    // the prettified TOOLS section render cleanly below. No raw duplicate open.
-    const exp = opts.expanded && m.role !== 'assistant';
-    grp.appendChild(makeMsgEntry(m, m._n, exp));
+    // Every band starts collapsed by default (opts.expanded is false). Assistant
+    // messages now render their tool calls as the same pretty arg cards the TOOLS
+    // section uses (see makeMsgEntry), so there's no raw [tool_call …] dump left
+    // to special-case.
+    grp.appendChild(makeMsgEntry(m, m._n, opts.expanded));
   });
   container.appendChild(grp);
 }
@@ -801,6 +822,41 @@ function renderOutputSection(container, out){
 // with its result. Heavy fields (e.g. write_file `content`) are token-weighted
 // and flagged as replaying every subsequent call. `tools` is an array of
 // {name, fields:[{key,value,chars,is_str}], result}.
+// Shared tool-call card markup. One source of truth for how a tool call looks,
+// used by both the TOOLS section (args + result back) and the INPUT band's
+// assistant messages (args only — the result returns as a separate tool message
+// and is shown in TOOLS). `fields` is the per-key arg breakdown
+// ({key,value,chars,is_str}); pass result + showResult to append the result row.
+function toolCardHtml(name, fields, n, opts){
+  opts = opts || {};
+  fields = fields || [];
+  const argTok = fields.reduce((a,f)=>a+Math.round((f.chars||0)/4), 0);
+  let fieldsHtml = '';
+  fields.forEach(f => {
+    const ftok = Math.round((f.chars||0)/4);
+    const heavy = (f.chars||0) >= 2000;  // ~500+ tok field is the costly one
+    fieldsHtml += `<div class="arg-field${heavy?' heavy':''}">`
+      + `<span class="af-key">${esc(f.key)}</span>`
+      + `<span class="af-tok">~${fmtNum(ftok)} tok · ${(f.chars||0).toLocaleString()} ch</span>`
+      + `<div class="af-val">${esc(f.value)}</div></div>`;
+  });
+  if (!fieldsHtml) fieldsHtml = '<div class="rt-empty" style="padding:4px 2px">(no arguments)</div>';
+  const nTag = n != null ? `<span class="tcd-n">${n}.</span>` : '';
+  let resultHtml = '';
+  if (opts.showResult){
+    const resTok = estTok(opts.result);
+    resultHtml = `<div class="tcd-result"><span class="tcr-label">← result · ~${fmtNum(resTok)} tok</span>`
+      + `<div class="tcr-val">${esc(opts.result == null ? '(no result captured)' : opts.result)}</div></div>`;
+  }
+  return `<div class="tcd-head">
+      ${nTag}<span class="tcd-name">${esc(name||'tool')}</span>
+      <span class="tcd-tok">args ~${fmtNum(argTok)} tok</span></div>
+    <div class="tcd-body">
+      ${fieldsHtml}
+      ${resultHtml}
+    </div>`;
+}
+
 function renderToolsSection(container, tools){
   const sec = document.createElement('div');
   sec.className = 'rt-section rt-tools';
@@ -811,28 +867,9 @@ function renderToolsSection(container, tools){
     body.innerHTML = '<div class="rt-empty">No tool calls on this round-trip — the model returned a final answer.</div>';
   } else {
     tools.forEach((tc, i) => {
-      const argTok = (tc.fields||[]).reduce((a,f)=>a+Math.round((f.chars||0)/4), 0);
       const card = document.createElement('div');
       card.className = 'tool-card';
-      let fieldsHtml = '';
-      (tc.fields||[]).forEach(f => {
-        const ftok = Math.round((f.chars||0)/4);
-        const heavy = (f.chars||0) >= 2000;  // ~500+ tok field is the costly one
-        fieldsHtml += `<div class="arg-field${heavy?' heavy':''}">`
-          + `<span class="af-key">${esc(f.key)}</span>`
-          + `<span class="af-tok">~${fmtNum(ftok)} tok · ${(f.chars||0).toLocaleString()} ch</span>`
-          + `<div class="af-val">${esc(f.value)}</div></div>`;
-      });
-      if (!fieldsHtml) fieldsHtml = '<div class="rt-empty" style="padding:4px 2px">(no arguments)</div>';
-      const resTok = estTok(tc.result);
-      card.innerHTML = `<div class="tcd-head">
-          <span class="tcd-n">${i+1}.</span><span class="tcd-name">${esc(tc.name||'tool')}</span>
-          <span class="tcd-tok">args ~${fmtNum(argTok)} tok</span></div>
-        <div class="tcd-body">
-          ${fieldsHtml}
-          <div class="tcd-result"><span class="tcr-label">← result · ~${fmtNum(resTok)} tok</span>
-            <div class="tcr-val">${esc(tc.result == null ? '(no result captured)' : tc.result)}</div></div>
-        </div>`;
+      card.innerHTML = toolCardHtml(tc.name, tc.fields, i+1, {showResult:true, result:tc.result});
       body.appendChild(card);
     });
   }

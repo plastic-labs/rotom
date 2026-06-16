@@ -458,7 +458,8 @@ def _parse_assembled(assembled_json):
         if not isinstance(m, dict):
             continue
         role = m.get("role")
-        text = _normalize_content(m.get("content"))
+        content_text = _normalize_content(m.get("content"))
+        text = content_text
         # assistant tool_calls (OpenAI-style) live alongside content. Keep them
         # STRUCTURED so the frontend can render args readably and weight the
         # heavy ones (e.g. a write_file `content` field). We still fold a
@@ -486,9 +487,10 @@ def _parse_assembled(assembled_json):
         msgs.append({
             "role": role,
             "text": text,
+            "content_text": content_text,
             "chars": len(text),
             "tool_calls": tool_calls,
-            "sig": _msg_sig(role, _normalize_content(m.get("content")), tool_calls),
+            "sig": _msg_sig(role, content_text, tool_calls),
             "compacted": compacted,
         })
     return msgs, total
