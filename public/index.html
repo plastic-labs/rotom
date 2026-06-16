@@ -218,6 +218,14 @@
     .rt-section.rt-output { border-left: 3px solid var(--assist); }
     .rt-input  > .rt-head { color: var(--user); }
     .rt-output > .rt-head { color: var(--assist); }
+    /* Uncaptured turn — payload was never recorded (trace started mid-session).
+       Amber/tool tint so it reads as a "missing data" marker, not an error. */
+    .rt-section.uncaptured { border-left: 3px solid var(--tool); }
+    .rt-section.uncaptured > .rt-head { color: var(--tool); }
+    .uncap-note { font-size: 12px; color: var(--muted); line-height: 1.5; padding: 4px 2px 10px; }
+    .uncap-block { margin-top: 8px; }
+    .uncap-label { font-size: 9px; letter-spacing: .4px; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 3px; }
+    .uncap-val { font-size: 12px; white-space: pre-wrap; word-break: break-word; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; }
     .rt-head .rt-arrow { font-weight: 700; opacity: .8; }
     .rt-head .rt-meta { margin-left: auto; color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 10px; }
     .rt-head.rt-toggle { cursor: pointer; user-select: none; }
@@ -1011,12 +1019,19 @@ function renderTurn(idx){
   let selectedCall = 0;
   const renderCall = () => {
     rtHost.innerHTML = '';
+    // Turn happened but its prompt snapshots were never captured (trace started
+    // mid-session). Render an explicit gap marker instead of a misleading empty
+    // round-trip — the turn number is still correct, we just have no payload.
+    if (turn.captured === false || !calls.length){
+      renderUncapturedNotice(rtHost, turn);
+      return;
+    }
     if (calls.length > 1){
       renderCallStepper(rtHost, calls, selectedCall, (i) => {
         selectedCall = i; renderCall();
       });
     }
-    const call = calls.length ? calls[selectedCall] : turn.honcho;
+    const call = calls[selectedCall];
     renderInputSection(rtHost, call);
     const rt = deriveRoundTrip(turn, selectedCall, calls);
     // OUTPUT now bundles the model's response + its tool calls (args→result)
@@ -1027,6 +1042,29 @@ function renderTurn(idx){
   renderCall();
 
   writeHash();
+}
+
+// A turn that has no captured prompt snapshots — typically a leading turn that
+// happened before trace capture was running. We still know the user message
+// (from the messages table) and the model's final text (from steps), so show
+// those plus a clear "payload not captured" banner. This keeps turn numbering
+// honest: the turn is real and counted, we just can't show its exact payload.
+function renderUncapturedNotice(host, turn){
+  const sec = document.createElement('div');
+  sec.className = 'rt-section uncaptured';
+  const userTxt = turn.user && turn.user.content != null ? String(turn.user.content) : '';
+  const finalTxt = (turn.summary && turn.summary.final_text) || '';
+  sec.innerHTML = `
+    <div class="rt-head"><span class="rt-arrow">⚠</span> PAYLOAD NOT CAPTURED
+      <span class="rt-meta">trace started mid-session</span></div>
+    <div class="rt-body">
+      <div class="uncap-note">This turn happened before context-trace capture was
+        running, so its exact assembled payload wasn't recorded. The turn is still
+        counted (numbering is correct); only the per-call payload is missing.</div>
+      ${userTxt ? `<div class="uncap-block"><span class="uncap-label">user message</span><div class="uncap-val">${esc(userTxt)}</div></div>` : ''}
+      ${finalTxt ? `<div class="uncap-block"><span class="uncap-label">model response (from transcript)</span><div class="uncap-val">${esc(finalTxt)}</div></div>` : ''}
+    </div>`;
+  host.appendChild(sec);
 }
 
 // Derive the OUTPUT (model response) and TOOLS (call args -> result) for a

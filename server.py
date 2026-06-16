@@ -35,6 +35,7 @@ page falls back to its own built-in dark theme. Nothing breaks without TV.
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import urllib.request
@@ -416,6 +417,21 @@ def _normalize_content(content):
 
 _COMPACTION_MARKERS = ("[CONTEXT COMPACTION]", "have been compacted")
 
+# The live Honcho recall block is appended to the END of the CURRENT turn's user
+# message (`...\n\n<memory-context>...</memory-context>`). It's injected fresh
+# each turn and stripped once that message becomes a prior message, so the same
+# user message changes bytes between turns. For cross-turn diffing we key the
+# signature on the recall-STRIPPED text so a user turn keeps a stable identity
+# (and doesn't read as 'new' just because its transient recall wrapper dropped).
+# Display text is left untouched — the recall still renders where it's sent.
+_RECALL_RE = re.compile(r"\s*<memory-context>.*?</memory-context>\s*$", re.S)
+
+
+def _strip_recall(text):
+    if not text:
+        return text
+    return _RECALL_RE.sub("", text)
+
 
 def _msg_sig(role, text, tool_calls):
     """Stable per-message signature for cross-call diffing. Two messages with
@@ -511,7 +527,10 @@ def _parse_assembled(assembled_json):
             # suppress the standalone result entry once it's shown in the card.
             "tool_call_id": m.get("tool_call_id") if role == "tool" else None,
             "tool_calls": tool_calls,
-            "sig": _msg_sig(role, content_text, tool_calls),
+            # Diff signature ignores the transient Honcho recall block so a user
+            # message keeps a stable identity across turns (it's stripped once
+            # the message becomes prior context). Display text stays full.
+            "sig": _msg_sig(role, _strip_recall(content_text), tool_calls),
             "compacted": compacted,
         })
     return msgs, total
@@ -548,7 +567,7 @@ def _shape_call(s):
     }
 
 
-def _diff_calls(calls):
+def _diff_calls(calls, prev_turn_sigs=None):
     """Tag each call's messages for the cached-collapse view.
 
     Within a turn, call K's payload is call K-1's payload plus whatever was
@@ -558,6 +577,13 @@ def _diff_calls(calls):
     previous call's payload. The frontend collapses seen-in-prev messages
     ('replayed, unchanged') and expands the new ones ('new this call').
 
+    `prev_turn_sigs` seeds the comparison for call-1 (ci==0) with the previous
+    TURN's final-call signatures. Without it, call-1 has nothing to diff against
+    and marks the entire replayed transcript 'new' — which is wrong whenever a
+    turn carries prior conversation (i.e. every turn after the first). With it,
+    call-1 correctly collapses the replayed transcript and surfaces only the
+    genuinely new message(s) this turn added (the new user message + recall).
+
     Also sets per-call `compacted` — True only when the compaction summary is
     NEW this call (its sig wasn't in the previous call). A compaction happens
     once; after that the transcript-with-summary replays normally and should
@@ -565,7 +591,7 @@ def _diff_calls(calls):
     where the rewrite actually lands, not every later call that still carries
     the (now-stable) summary message.
     """
-    prev_sigs = set()
+    prev_sigs = set(prev_turn_sigs) if prev_turn_sigs else set()
     for ci, call in enumerate(calls):
         msgs = call.get("assembled") or []
         # A compaction summary is "new" iff it appears this call but its sig was
@@ -575,37 +601,55 @@ def _diff_calls(calls):
             for m in msgs
         )
         for m in msgs:
-            m["seen_in_prev"] = (ci > 0 and m.get("sig") in prev_sigs)
+            # Compare against the prior call's sigs — for ci==0 that's the
+            # previous turn's final payload (seeded above), so the replayed
+            # transcript collapses instead of being marked all-new.
+            m["seen_in_prev"] = (bool(prev_sigs) and m.get("sig") in prev_sigs)
         # On the rewrite call, the prior block changed — don't pretend any of it
         # is "replayed unchanged"; surface it.
         if new_compaction:
             for m in msgs:
                 m["seen_in_prev"] = False
         call["compacted"] = new_compaction
+        # prev_index is the within-turn previous call (None for call-1, which
+        # diffs against the prior turn, not a sibling call).
         call["prev_index"] = ci - 1 if ci > 0 else None
         prev_sigs = {m.get("sig") for m in msgs}
     return calls
 
 
-def _take_turn_calls(snapshot_groups, i):
-    """For the i-th turn, return (calls[], first_call) where calls is every
-    API call in that turn (each its own exact payload), shaped for the UI.
+def _call_user_count(call):
+    """How many role=user messages are in this call's assembled payload.
 
-    calls is the new per-call axis (the sub-stepper); first_call is kept for
-    the existing single-recall honcho lane / token rollup (backward compat).
-    Returns ([], None) when this turn has no captured snapshots.
-    """
-    if i >= len(snapshot_groups):
-        return [], None
-    group = snapshot_groups[i] or []
+    The number of user messages in a turn's FIRST API-call payload equals that
+    turn's real ordinal (turn 1 carries 1 user msg, turn 3 carries 3, ...),
+    because every prior user message is replayed in the transcript. We use this
+    to align captured snapshots to the real user-message turns even when the
+    leading turn(s) were never captured (trace started mid-session)."""
+    if not call:
+        return 0
+    return sum(1 for m in (call.get("assembled") or []) if m.get("role") == "user")
+
+
+def _shape_group(group, prev_turn_sigs):
+    """Shape one snapshot group (a turn's API calls) for the UI and band it.
+
+    `prev_turn_sigs` is the set of message signatures from the PREVIOUS turn's
+    final call, so call-1 of this turn can collapse the replayed transcript
+    instead of marking the whole prior conversation 'new' (the off-by-one that
+    made an uncaptured leading turn look like its successor). Returns
+    (calls[], first_call, last_call_sigs)."""
     calls = []
-    for s in group:
+    for s in (group or []):
         shaped = _shape_call(s)
         if shaped:
             calls.append(shaped)
-    _diff_calls(calls)
+    _diff_calls(calls, prev_turn_sigs)
     first = calls[0] if calls else None
-    return calls, first
+    last_sigs = set()
+    if calls:
+        last_sigs = {m.get("sig") for m in (calls[-1].get("assembled") or [])}
+    return calls, first, last_sigs
 
 
 def build_trace(session_id):
@@ -617,13 +661,35 @@ def build_trace(session_id):
     snapshots = load_prompt_snapshots(session_id)
 
     turns = []
-    snap_i = 0
+    # Align captured snapshot groups to REAL user-message turns by ordinal, not
+    # by parallel index. A snapshot group's real turn number = the count of user
+    # messages in its first call's payload (every prior user msg is replayed, so
+    # turn N's payload carries N user messages). When trace capture starts
+    # mid-session, leading turns have no snapshot; parallel indexing would then
+    # shift every captured group onto the wrong turn (turn 2's payload shown as
+    # "Turn 1", etc.). Keying by user-count fixes that and lets us mark the
+    # uncaptured leading turns explicitly.
+    #
+    # We shape lazily so each group can be banded against the PREVIOUS turn's
+    # final-call signatures (cross-turn cached-collapse). Build a turn_number ->
+    # raw group map first, then walk turns in order shaping as we go.
+    groups_by_turn = {}
+    for group in snapshots:
+        if not group:
+            continue
+        # Peek the first call's user-message count without fully banding yet.
+        probe = _shape_call(group[0])
+        tnum = _call_user_count(probe)
+        if tnum and tnum not in groups_by_turn:
+            groups_by_turn[tnum] = group
+    prev_turn_sigs = set()
     # Running record of every message rendered in PRIOR turns. By turn N, all
     # of this is still in the model's context window (the transcript is re-sent
     # each turn) — the per-turn view otherwise hides it, making each turn look
     # like the model only saw the system prompt + the current message.
     prior_msgs = []
-    for t in raw_turns:
+    for turn_idx, t in enumerate(raw_turns):
+        turn_number = turn_idx + 1   # 1-indexed real turn (one per user message)
         u = t["user"]
         # Snapshot the prior-history as it stood entering THIS turn.
         prior_for_turn = {
@@ -684,7 +750,9 @@ def build_trace(session_id):
                         "command": "", "result": content,
                     })
 
-        turn_calls, first_call = _take_turn_calls(snapshots, snap_i)
+        group = groups_by_turn.get(turn_number)
+        turn_calls, first_call, last_sigs = _shape_group(group, prev_turn_sigs)
+        captured = bool(turn_calls)
         turns.append({
             "user": None if u is None else {
                 "content": u.get("content"),
@@ -697,6 +765,12 @@ def build_trace(session_id):
             # Every API call in this turn, each with its own exact assembled
             # payload + recall + token stats. This is the per-call sub-stepper.
             "calls": turn_calls,
+            # True when this turn has captured prompt snapshots. False = the
+            # turn happened but trace capture wasn't running for it (typically
+            # leading turns before capture started). The UI shows an explicit
+            # "not captured" marker rather than silently shifting numbering.
+            "captured": captured,
+            "turn_number": turn_number,
             "prior": prior_for_turn,
             "summary": {
                 "tool_calls": n_calls,
@@ -705,7 +779,11 @@ def build_trace(session_id):
                 "final_tokens": final_tokens,
             },
         })
-        snap_i += 1
+        # Seed the next turn's call-1 banding with this turn's final payload, so
+        # the replayed transcript collapses across the turn boundary. Only carry
+        # it forward when this turn actually had a captured payload.
+        if last_sigs:
+            prev_turn_sigs = last_sigs
 
         # Fold THIS turn's messages into the running prior-history so the NEXT
         # turn can show "everything already in context." Compact previews only
