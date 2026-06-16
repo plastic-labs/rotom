@@ -764,7 +764,7 @@ function renderInputSection(container, call){
   const prevLabel = call.prev_index != null ? call.prev_index + 1 : null;
   renderInputBand(body, 'cached',   cached,   {expanded:false, prevLabel});
   renderInputBand(body, 'replayed', replayed, {expanded:false, prevLabel});
-  renderInputBand(body, 'new',      fresh,    {expanded:true,  prevLabel});
+  renderInputBand(body, 'new',      fresh,    {expanded:false, prevLabel});
   // NOTE: the live Honcho <memory-context> recall is NOT rendered as its own
   // lane — it's appended verbatim to the END of this turn's user message
   // content, so it already appears raw inside the user message in the NEW band
@@ -789,7 +789,7 @@ function renderOutputSection(container, out){
     let html = '';
     if (out.reasoning) html += `<div class="reason">Reasoning:\n${esc(out.reasoning)}</div>\n\n`;
     if ((out.content||'').trim()) html += esc(out.content);
-    const lyr = makeLayer({ dot:'assist', title:'Assistant', body: html, expanded:true, isHtml:true, role:'assistant' });
+    const lyr = makeLayer({ dot:'assist', title:'Assistant', body: html, expanded:false, isHtml:true, role:'assistant' });
     body.appendChild(lyr);
   }
   sec.appendChild(body);
