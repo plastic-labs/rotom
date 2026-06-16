@@ -13,10 +13,20 @@ step, no framework.
 
 ## Quick start
 
+> **Heads up — this may need Hermes-side changes.** Rotom reads columns that a
+> vanilla Hermes install does not necessarily write. In particular it depends on
+> a `system_prompt` column on the `sessions` table (the full assembled context
+> per session) — that's the entire point of the tool. It's present and populated
+> on the machine Rotom was built for, but you should confirm it exists on your
+> own `state.db` rather than assume it. See
+> [Hermes-side requirements](#hermes-side-requirements) below before expecting
+> the trace view to work. The session *list* will populate from most DBs; the
+> per-turn *context view* will be thin or empty without that column.
+
 **Prerequisite:** [Hermes Agent](https://hermes-agent.nousresearch.com/docs)
 installed and used at least once, so that `~/.hermes/state.db` exists with some
-sessions in it. The viewer reads that database; it does not generate data of its
-own.
+sessions in it — **plus** the schema additions described below. The viewer reads
+that database; it does not generate data of its own.
 
 ```bash
 git clone git@github.com:vintrocode/rotom.git
@@ -29,6 +39,46 @@ process is required.
 
 You should see your recent sessions in the left sidebar. Pick one and use `←` /
 `→` to page through its turns.
+
+---
+
+## Hermes-side requirements
+
+Rotom is a *reader* over Hermes' SQLite store. It cannot show data Hermes never
+wrote. Concretely, it queries:
+
+- **`sessions`** — `id`, `source`, `model`, `title`, `started_at`, `ended_at`,
+  `message_count`, `parent_session_id`, cost columns, and crucially
+  **`system_prompt`** (the assembled context for the session).
+- **`messages`** — `role`, `content`, `tool_calls`, `tool_call_id`, `tool_name`,
+  `timestamp`, `token_count`, `finish_reason`, `reasoning_content`.
+- **`prompt_snapshots`** *(optional)* — per-API-call Honcho/context snapshots.
+  Rotom checks for this table and skips it cleanly if absent.
+
+The parts a **stock Hermes may not write**, and which therefore require a local
+Hermes change to populate:
+
+1. **`sessions.system_prompt`** — the full assembled system prompt per session.
+   This is the headline feature; without it the context view is empty. On the
+   machine Rotom was built for, this column is present and populated (424 of 428
+   sessions at last check). Whether a clean Hermes install writes it depends on
+   the Hermes version and config — confirm it on your own DB before assuming.
+   If it's empty, you'll need a Hermes that persists the rendered prompt to this
+   column.
+2. **`messages.tool_calls` / `tool_call_id` pairing** — needed to render tool
+   calls *with their arguments*, in execution order. If your Hermes stores tool
+   calls differently (or only stores results), steps will look bare.
+3. **`prompt_snapshots`** — only needed for the Honcho recall view; safe to skip.
+
+**Bottom line for sharing:** your friend will need the same Hermes-side patch
+you're running, or at minimum a Hermes that writes `sessions.system_prompt` and
+preserves per-message `tool_calls`. Without it, Rotom runs and lists sessions
+but the per-turn context view won't have the data it's designed to show. If the
+schema differs, the safe path is to either port the same writer change into
+their Hermes or adapt the `SELECT`s in `server.py` to whatever their schema
+actually exposes.
+
+---
 
 ### Configuration (all optional)
 
