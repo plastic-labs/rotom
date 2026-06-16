@@ -140,27 +140,26 @@ everything else works exactly the same. There's also a local light/dark toggle
 
 ## What it shows
 
-For any session you pick from the sidebar:
+For any session you pick from the sidebar, each turn shows:
 
-- **Full assembled prompt** *(when `trace.capture_honcho` is on)* — the exact
-  `api_messages` array sent to the model, one collapsible entry per message with
-  role badges and token estimates. This is the literal payload; every lane below
-  is a curated view of it. Within a turn Hermes makes **one API call per model
-  round-trip** (each tool result triggers another call with the grown
-  transcript), and each call is a different payload — so an **API-call stepper**
-  lets you page through every call in the turn (`call 1 of N`), watching the
-  transcript grow call by call. The provider's input / cache-read token counts
-  for the selected call are shown inline.
-- **System Prompt** — the static cached prefix the model received (typically
-  tens of thousands of characters), auto-split into its real sub-sections
-  (Persona, Memory, User Profile, Honcho context, Available Skills, Session
-  Context).
-- **User Message** — the turn's user input, with token count.
-- **Ordered steps** — assistant text and tool calls **interleaved exactly as
-  they executed**. Each tool call shows:
-  - `→ call` — the actual command / query / path / code (pulled from the call's
-    arguments), not just the bare tool name.
-  - `← result` — the output that call produced, paired via `tool_call_id`.
+- **Full assembled prompt** *(when `trace.capture_honcho` is on)* — the primary
+  view, expanded by default: the exact `api_messages` array sent to the model,
+  one collapsible entry per message with role badges and token estimates. This
+  is the literal payload — ground truth. Within a turn Hermes makes **one API
+  call per model round-trip** (each tool result triggers another call with the
+  grown transcript), and each call is a different payload — so an **API-call
+  stepper** lets you page through every call in the turn (`call 1 of N`),
+  watching the transcript grow call by call. The provider's input / cache-read
+  token counts for the selected call are shown inline.
+- **Turn narrative** *(collapsed)* — the curated decomposition, kept below the
+  assembled prompt and out of the way. It carries what the input-only assembled
+  payload can't: the model's **response** text + reasoning + `finish_reason`,
+  the readable tool **call→result** pairing (`→ call` with the command pulled
+  from arguments, `← result` paired via `tool_call_id`), the static **System
+  Prompt** split into sub-sections, the conversation **history** already in
+  context, and the **Honcho recall** block split into its sections. Expand it
+  when you want the narrative; reach for the assembled prompt when you want
+  exactly-what-was-sent.
 
 Sessions can be **pinned** (the pin icon on each row) to float them to the top
 of the list. Pins are a local UI preference stored in `localStorage` — the

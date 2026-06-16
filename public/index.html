@@ -712,7 +712,7 @@ function renderAssembledLayer(container, honcho, callIdx, callCount){
     ? ` · call ${aci}/${callCount}` : '';
   const wrap = makeLayer({
     dot:'sys', title:`Full assembled prompt (exact payload sent${callTag})`, tokens:null,
-    expanded:false, isHtml:true, body:'<div class="nested" id="asmnest"></div>'
+    expanded:true, isHtml:true, body:'<div class="nested" id="asmnest"></div>'
   });
   wrap.querySelector('.tokens') && wrap.querySelector('.tokens').remove();
   wrap.querySelector('.layer-header .title').insertAdjacentHTML('beforeend',
@@ -881,6 +881,21 @@ function renderTurn(idx){
   };
   renderCall();
 
+  // ---- Turn narrative (collapsed) -------------------------------------------
+  // The full assembled prompt above is now the primary view. The per-role
+  // decomposition (system / history / user+recall / assistant / tool) is kept
+  // but demoted into ONE collapsed section: it carries things the assembled
+  // payload doesn't — the model's RESPONSE text + reasoning + finish_reason,
+  // the readable tool-call→result pairing, and the Honcho recall split into
+  // sub-sections. Expand when you want the curated narrative; the assembled
+  // prompt is the ground truth.
+  const narrLayer = makeLayer({
+    dot:'sys', title:'Turn narrative — response, tool results & role breakdown',
+    tokens:null, expanded:false, isHtml:true, body:'<div id="narrbody"></div>'
+  });
+  c.appendChild(narrLayer);
+  const narr = narrLayer.querySelector('#narrbody');
+
   // Each turn is rendered as a sequence of ROLE GROUPS — the top-level
   // container is the chat-template role (system / user / assistant / tool),
   // because that's the real shape of what's sent to the model. Everything
@@ -891,13 +906,13 @@ function renderTurn(idx){
     note: 'static cached prefix — built once at session start, re-sent byte-identical every turn'
   });
   renderSystemLayer(sysGroup._body, currentTrace.system_prompt);
-  c.appendChild(sysGroup);
+  narr.appendChild(sysGroup);
 
   // Conversation history already in context entering this turn. This is NOT a
   // single role — it's the whole prior transcript (user + assistant + tool
   // messages) replayed each turn — so it sits in its own neutral band rather
   // than under one role group.
-  renderPriorLayer(c, turn.prior);
+  renderPriorLayer(narr, turn.prior);
 
   // USER role — your message for this turn. The live Honcho <memory-context>
   // recall is NOT its own message: it's appended to the END of this user
@@ -919,7 +934,7 @@ function renderTurn(idx){
       addEstBadge(uLayer, estTokBadge(turn.user.content));
       userGroup._body.appendChild(uLayer);
     }
-    c.appendChild(userGroup);
+    narr.appendChild(userGroup);
   }
 
   // ASSISTANT / TOOL roles — the model's output and the tool results that come
@@ -941,7 +956,7 @@ function renderTurn(idx){
       });
       addEstBadge(aLayer, estTokBadge((s.content||'') + (s.reasoning||'')));
       aGroup._body.appendChild(aLayer);
-      c.appendChild(aGroup);
+      narr.appendChild(aGroup);
     } else if (s.kind === 'tool_call'){
       callNo++;
       const cmd = s.command || s.arguments || '';
@@ -960,7 +975,7 @@ function renderTurn(idx){
       // result tokens are the big driver — surface them in the header
       addEstBadge(tLayer, estTokBadge(s.result));
       tGroup._body.appendChild(tLayer);
-      c.appendChild(tGroup);
+      narr.appendChild(tGroup);
     }
   });
   writeHash();
