@@ -203,13 +203,19 @@ def load_messages(session_id):
 
 
 def load_prompt_snapshots(session_id):
-    """Load the per-turn Honcho recall blocks captured at API-call time.
+    """Load ALL per-API-call snapshots, grouped by turn, in order.
 
-    Returns the FIRST snapshot per turn_id (lowest api_call_index) — that's
-    the recall block as it was assembled for that turn's opening API call.
-    Ordered by id so the list lines up chronologically with the turn list.
-    The table only has rows when Hermes ran with trace.capture_honcho on, so
-    this gracefully returns [] on older sessions or a missing table.
+    Within a single user-turn Hermes makes one API call per round-trip to the
+    model (each tool call triggers another call with the growing transcript).
+    Each call has its OWN assembled_prompt — a genuinely different payload sent
+    to the LLM — so we keep every one, grouped by turn_id and ordered by
+    api_call_index (id as tiebreak).
+
+    Returns a list of turn-groups in chronological order; each group is a list
+    of snapshot dicts (the calls for that turn). The i-th group lines up with
+    the i-th parsed turn. The table only has rows when Hermes ran with
+    trace.capture_honcho on, so this returns [] gracefully on older sessions or
+    a missing table.
     """
     con = _connect()
     try:
@@ -231,17 +237,25 @@ def load_prompt_snapshots(session_id):
             """,
             (session_id,),
         ).fetchall()
-        # Collapse to the first snapshot per turn_id (the turn's opening call).
-        by_turn = {}
+        # Group by turn_id, preserving first-seen order. A null turn_id gets its
+        # own singleton group keyed by row id so it still renders.
+        groups = {}
         order = []
         for r in rows:
             d = dict(r)
             tid = d.get("turn_id")
             key = tid if tid else f"__call_{d['id']}"
-            if key not in by_turn:
-                by_turn[key] = d
+            if key not in groups:
+                groups[key] = []
                 order.append(key)
-        return [by_turn[k] for k in order]
+            groups[key].append(d)
+        # Sort each group's calls by api_call_index (fall back to id).
+        for key in groups:
+            groups[key].sort(key=lambda d: (
+                d.get("api_call_index") if d.get("api_call_index") is not None else 0,
+                d.get("id") or 0,
+            ))
+        return [groups[k] for k in order]
     finally:
         con.close()
 
@@ -409,24 +423,19 @@ def _parse_assembled(assembled_json):
     return msgs, total
 
 
-def _take_snapshot(snapshots, i):
-    """Shape the i-th captured Honcho snapshot for the frontend, or None.
+def _shape_call(s):
+    """Shape a single API-call snapshot for the frontend, or None.
 
-    The snapshot list is the first-per-turn recall blocks in chronological
-    order, so the i-th turn gets the i-th snapshot. Returns None when this
-    turn has no captured recall (older sessions, capture flag off, or a turn
-    with no memory recall).
+    Each snapshot is one API call within a turn — its own assembled_prompt
+    (the exact payload sent) plus the recall block that rode on it and the
+    provider token stats for that call. Returns None only when the row carries
+    neither a recall block nor an assembled prompt.
     """
-    if i >= len(snapshots):
-        return None
-    s = snapshots[i]
     if not s:
         return None
     has_block = bool((s.get("honcho_block") or "").strip())
     assembled_msgs, assembled_chars = _parse_assembled(s.get("assembled_prompt"))
     has_assembled = bool(assembled_msgs)
-    # Surface the snapshot if EITHER the recall block or the full assembled
-    # prompt is present — a turn can have an assembled prompt with no recall.
     if not has_block and not has_assembled:
         return None
     return {
@@ -443,6 +452,26 @@ def _take_snapshot(snapshots, i):
         "assembled": assembled_msgs,
         "assembled_chars": assembled_chars,
     }
+
+
+def _take_turn_calls(snapshot_groups, i):
+    """For the i-th turn, return (calls[], first_call) where calls is every
+    API call in that turn (each its own exact payload), shaped for the UI.
+
+    calls is the new per-call axis (the sub-stepper); first_call is kept for
+    the existing single-recall honcho lane / token rollup (backward compat).
+    Returns ([], None) when this turn has no captured snapshots.
+    """
+    if i >= len(snapshot_groups):
+        return [], None
+    group = snapshot_groups[i] or []
+    calls = []
+    for s in group:
+        shaped = _shape_call(s)
+        if shaped:
+            calls.append(shaped)
+    first = calls[0] if calls else None
+    return calls, first
 
 
 def build_trace(session_id):
@@ -521,6 +550,7 @@ def build_trace(session_id):
                         "command": "", "result": content,
                     })
 
+        turn_calls, first_call = _take_turn_calls(snapshots, snap_i)
         turns.append({
             "user": None if u is None else {
                 "content": u.get("content"),
@@ -528,7 +558,11 @@ def build_trace(session_id):
                 "timestamp": u.get("timestamp"),
             },
             "steps": steps,
-            "honcho": _take_snapshot(snapshots, snap_i),
+            # First call's recall — kept for the honcho lane + token rollup.
+            "honcho": first_call,
+            # Every API call in this turn, each with its own exact assembled
+            # payload + recall + token stats. This is the per-call sub-stepper.
+            "calls": turn_calls,
             "prior": prior_for_turn,
             "summary": {
                 "tool_calls": n_calls,
@@ -563,7 +597,11 @@ def build_trace(session_id):
     # Session-level Honcho recall aggregate for the cost bar: how much
     # memory-recall weight (in estimated tokens) was injected across the
     # captured turns, and how many turns actually carried a recall block.
-    _hon_turns = [s for s in snapshots if (s.get("honcho_block") or "").strip()]
+    # snapshots is now a list of per-turn groups (each a list of API calls);
+    # use the FIRST call per turn as that turn's representative recall (the
+    # recall block is assembled once per turn and rides every call in it).
+    _first_calls = [g[0] for g in snapshots if g]
+    _hon_turns = [s for s in _first_calls if (s.get("honcho_block") or "").strip()]
     honcho_summary = {
         "captured": bool(_hon_turns),
         "turns": len(_hon_turns),

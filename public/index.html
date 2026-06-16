@@ -241,6 +241,39 @@
     .tc-result .tc-label { color: var(--muted); }
     .reason { color: var(--muted); font-style: italic; }
 
+    /* API-call sub-stepper: within one user-turn Hermes makes N API calls
+       (one per model round-trip / tool result). Each is a distinct payload
+       sent to the LLM, so this picker pages through them. The assembled-prompt
+       lane re-renders for the selected call. */
+    .call-stepper {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      padding: 9px 12px; margin: 0 0 10px;
+      background: var(--accent-soft, var(--color-bg-muted));
+      border: 1px solid var(--border-soft); border-radius: 8px;
+    }
+    .call-stepper .cs-label {
+      font-size: 10px; letter-spacing: .5px; text-transform: uppercase;
+      color: var(--muted); font-family: var(--font-brand, inherit);
+    }
+    .call-stepper .cs-info { font-size: 11px; color: var(--muted); margin-left: auto; }
+    .call-stepper .cs-info b { color: var(--accent); }
+    .cs-btns { display: flex; gap: 4px; flex-wrap: wrap; }
+    .cs-btn {
+      min-width: 26px; height: 24px; padding: 0 6px;
+      font-size: 11px; font-family: var(--font-mono, monospace);
+      background: var(--color-surface, transparent); color: var(--fg);
+      border: 1px solid var(--border-soft); border-radius: 5px; cursor: pointer;
+      transition: background .12s, color .12s, border-color .12s;
+    }
+    .cs-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .cs-btn.active {
+      background: var(--accent); color: var(--color-bg, #000);
+      border-color: var(--accent); font-weight: 600;
+    }
+    .cs-arrow { font-weight: 700; }
+    .cs-btn:disabled { opacity: .35; cursor: default; }
+    .cs-btn:disabled:hover { border-color: var(--border-soft); color: var(--fg); }
+
     .empty-state { padding: 60px 40px; text-align: center; color: var(--muted); }
 
     /* Standard pane action button (matches other artifacts) */
@@ -621,19 +654,64 @@ function renderHonchoLayer(container, honcho){
   }
 }
 
+// API-call sub-stepper. Renders a row of numbered buttons (one per API call
+// in this turn) plus ←/→ arrows. Clicking selects a call; onPick(i) re-renders
+// the assembled lane for that call. Shows the selected call's payload size so
+// you can see the transcript growing call to call.
+function renderCallStepper(container, calls, selected, onPick){
+  const wrap = document.createElement('div');
+  wrap.className = 'call-stepper';
+  const sel = calls[selected] || {};
+  const aci = sel.api_call_index != null ? sel.api_call_index : (selected+1);
+  const chars = sel.assembled_chars || 0;
+  const inTok = sel.total_input_tokens;
+  const crTok = sel.cache_read_tokens;
+  const provBits = [
+    inTok != null ? `input ${fmtNum(inTok)}` : '',
+    crTok != null ? `cache-read ${fmtNum(crTok)}` : '',
+  ].filter(Boolean).join(' · ');
+  let btns = '';
+  // ← prev
+  btns += `<button class="cs-btn cs-arrow" data-go="prev" ${selected===0?'disabled':''}>&larr;</button>`;
+  calls.forEach((cdata, i) => {
+    const n = cdata.api_call_index != null ? cdata.api_call_index : (i+1);
+    btns += `<button class="cs-btn ${i===selected?'active':''}" data-i="${i}" title="API call #${n} · ${(cdata.assembled_chars||0).toLocaleString()} chars">${n}</button>`;
+  });
+  // → next
+  btns += `<button class="cs-btn cs-arrow" data-go="next" ${selected===calls.length-1?'disabled':''}>&rarr;</button>`;
+  wrap.innerHTML = `<span class="cs-label">API call</span>
+    <div class="cs-btns">${btns}</div>
+    <span class="cs-info"><b>call ${aci}</b> of ${calls.length} · ${chars.toLocaleString()} chars${provBits ? ' · '+provBits : ''}</span>`;
+  // wire clicks
+  wrap.querySelectorAll('.cs-btn').forEach(b => {
+    b.onclick = () => {
+      if (b.disabled) return;
+      if (b.dataset.go === 'prev') return onPick(Math.max(0, selected-1));
+      if (b.dataset.go === 'next') return onPick(Math.min(calls.length-1, selected+1));
+      if (b.dataset.i != null) return onPick(parseInt(b.dataset.i, 10));
+    };
+  });
+  container.appendChild(wrap);
+}
+
 // Full assembled prompt — the EXACT api_messages array as sent to the model on
-// this turn's opening API call (captured to prompt_snapshots.assembled_prompt
-// when trace.capture_honcho is on). This is ground truth: every other lane on
-// the page is a curated decomposition, this is the literal payload. Renders
-// nothing when not captured. Each message is collapsed by default (the array
-// is large — often 100+ messages / hundreds of KB); expand to read verbatim.
-function renderAssembledLayer(container, honcho){
+// a specific API call (captured to prompt_snapshots.assembled_prompt when
+// trace.capture_honcho is on). This is ground truth: every other lane on the
+// page is a curated decomposition, this is the literal payload. Renders nothing
+// when not captured. Each message is collapsed by default (the array is large —
+// often 100+ messages / hundreds of KB); expand to read verbatim. callIdx/
+// callCount, when given, label which API call within the turn this is.
+function renderAssembledLayer(container, honcho, callIdx, callCount){
   const msgs = honcho && honcho.assembled;
   if (!msgs || !msgs.length) return;
   const totalChars = honcho.assembled_chars || msgs.reduce((a,m)=>a+(m.chars||0),0);
   const totalTok = Math.round(totalChars/4);
+  const aci = honcho.api_call_index != null ? honcho.api_call_index
+            : (callIdx != null ? callIdx+1 : null);
+  const callTag = (aci != null && callCount)
+    ? ` · call ${aci}/${callCount}` : '';
   const wrap = makeLayer({
-    dot:'sys', title:'Full assembled prompt (exact payload sent)', tokens:null,
+    dot:'sys', title:`Full assembled prompt (exact payload sent${callTag})`, tokens:null,
     expanded:false, isHtml:true, body:'<div class="nested" id="asmnest"></div>'
   });
   wrap.querySelector('.tokens') && wrap.querySelector('.tokens').remove();
@@ -745,14 +823,10 @@ function renderTurn(idx){
   // Origin banner — loud when the "user" messages weren't typed by Vince.
   renderOriginBanner(c);
 
-  // Full assembled prompt (ground truth — the exact api_messages array as sent).
-  // Sits at the top, above the curated role decomposition, because it's the
-  // literal payload everything else on the page is derived from. Collapsed by
-  // default; renders nothing if not captured for this turn.
-  renderAssembledLayer(c, turn.honcho);
-
   const steps = turn.steps || [];
   const nCalls = (turn.summary && turn.summary.tool_calls) || 0;
+  // Per-API-call snapshots for this turn (each its own exact payload sent).
+  const calls = turn.calls || [];
 
   // ---- per-turn token rollup (estimated, chars/4) ----
   // System prompt is re-sent every turn, so it counts toward this turn's input.
@@ -773,12 +847,39 @@ function renderTurn(idx){
   const head = document.createElement('div');
   head.className = 'turn-head';
   const honBit = honEst ? ` · <span class="hon-bit">honcho ${fmtNum(honEst)}</span>` : '';
+  const apiBit = calls.length
+    ? `<span>${calls.length} API call${calls.length===1?'':'s'} <span class="q" style="opacity:.55">(each its own payload ↓)</span></span>`
+    : '';
   head.innerHTML = `<span><b>Turn ${idx+1}</b> of ${total}</span>
     <span>${nCalls} tool call${nCalls===1?'':'s'}</span>
+    ${apiBit}
     <span class="est-roll">≈ ${fmtNum(turnEst)} tok this turn <span class="q" style="opacity:.55;font-style:italic">est</span></span>
     <span class="meta">sys ${fmtNum(sysEst)} · user ${fmtNum(userEst)}${honBit} · steps ${fmtNum(stepEst)}</span>
     <span class="meta">steps shown in execution order ↓</span>`;
   c.appendChild(head);
+
+  // ---- API-call sub-stepper + full assembled prompt -------------------------
+  // Within this one user-turn, Hermes made N API calls (one per model
+  // round-trip — each tool result triggers another call with the grown
+  // transcript). Each call is a DIFFERENT payload sent to the LLM. The stepper
+  // pages through them; the assembled-prompt lane below re-renders for the
+  // selected call. Defaults to call #1 (the turn's opening payload).
+  const asmHost = document.createElement('div');
+  c.appendChild(asmHost);
+  let selectedCall = 0;
+  const renderCall = () => {
+    asmHost.innerHTML = '';
+    if (calls.length > 1){
+      renderCallStepper(asmHost, calls, selectedCall, (i) => {
+        selectedCall = i; renderCall();
+      });
+    }
+    // The selected call's exact payload (falls back to turn.honcho for old
+    // sessions that have no per-call array but do have a single snapshot).
+    const callData = calls.length ? calls[selectedCall] : turn.honcho;
+    renderAssembledLayer(asmHost, callData, calls.length ? selectedCall : null, calls.length);
+  };
+  renderCall();
 
   // Each turn is rendered as a sequence of ROLE GROUPS — the top-level
   // container is the chat-template role (system / user / assistant / tool),

@@ -143,10 +143,14 @@ everything else works exactly the same. There's also a local light/dark toggle
 For any session you pick from the sidebar:
 
 - **Full assembled prompt** *(when `trace.capture_honcho` is on)* — the exact
-  `api_messages` array sent to the model on that turn's opening call: system
-  prefix + full replayed transcript + the recall-injected user message, one
-  collapsible entry per message with role badges and token estimates. This is
-  the literal payload; every lane below is a curated view of it.
+  `api_messages` array sent to the model, one collapsible entry per message with
+  role badges and token estimates. This is the literal payload; every lane below
+  is a curated view of it. Within a turn Hermes makes **one API call per model
+  round-trip** (each tool result triggers another call with the grown
+  transcript), and each call is a different payload — so an **API-call stepper**
+  lets you page through every call in the turn (`call 1 of N`), watching the
+  transcript grow call by call. The provider's input / cache-read token counts
+  for the selected call are shown inline.
 - **System Prompt** — the static cached prefix the model received (typically
   tens of thousands of characters), auto-split into its real sub-sections
   (Persona, Memory, User Profile, Honcho context, Available Skills, Session
