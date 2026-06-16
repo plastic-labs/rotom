@@ -257,7 +257,11 @@
     .compaction-badge b { color: var(--tool); font-family: var(--font-brand, inherit); }
 
     /* TOOLS: per-key arg fields (the real input to the tool) */
-    .tool-card { margin: 0 0 10px; border: 1px solid var(--border-soft); border-radius: 8px; overflow: hidden; }
+    /* white-space:normal so literal newlines in the card's HTML template don't
+       render as blank lines when a card sits inside a pre-wrap .layer-content
+       (the assistant box). The .af-val / .tcr-val boxes re-enable pre-wrap for
+       the actual values. */
+    .tool-card { margin: 0 0 10px; border: 1px solid var(--border-soft); border-radius: 8px; overflow: hidden; white-space: normal; }
     .tool-card > .tcd-head {
       display: flex; align-items: center; gap: 9px; padding: 7px 12px;
       background: var(--color-bg-muted, var(--surface-2)); font-size: 12px;
@@ -291,8 +295,12 @@
     }
     /* assistant plain text shown above its tool cards in the INPUT band */
     .msg-lead { white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
-    /* one-line stub for a tool result already shown in a card above */
-    .paired-stub { color: var(--muted); font-size: 11px; font-style: italic; opacity: .8; }
+    /* title badge: this assistant message carries N tool calls */
+    .tc-badge {
+      margin-left: 7px; padding: 1px 7px; border-radius: 999px;
+      font-size: 9px; font-weight: 700; letter-spacing: .4px;
+      color: var(--tool); border: 1px solid currentColor; opacity: .9; white-space: nowrap;
+    }
 
     /* API-call sub-stepper: within one user-turn Hermes makes N API calls
        (one per model round-trip / tool result). Each is a distinct payload
@@ -641,6 +649,13 @@ function renderCallStepper(container, calls, selected, onPick){
 // Memory / User Profile / Skills / Session Context) so expanding the cached
 // prefix gives you navigable sections, not a 30KB wall.
 function makeMsgEntry(m, n, expanded, pairedIds){
+  // A role=tool message whose result is already shown inside an assistant card
+  // above (paired by call id) is DROPPED here — the result lives in the card,
+  // so the standalone entry would be an empty box pointing up. Returning null
+  // tells the band to skip it. (It's still counted in the band header total.)
+  if (m.role === 'tool' && m.tool_call_id && pairedIds && pairedIds.has(m.tool_call_id)){
+    return null;
+  }
   const roleDot = {system:'sys', user:'user', assistant:'assist', tool:'tool'};
   const dot = roleDot[m.role] || 'sys';
   const rcls = {system:'r-system', user:'r-user', assistant:'r-assist', tool:'r-tool'}[m.role] || '';
@@ -649,11 +664,6 @@ function makeMsgEntry(m, n, expanded, pairedIds){
   // pretty arg cards the TOOLS section uses, args + paired result in one box.
   const tcs = (m.role === 'assistant' && Array.isArray(m.tool_calls)) ? m.tool_calls : [];
   const hasCards = tcs.length > 0;
-  // A role=tool message whose result is already shown inside an assistant card
-  // above (same payload) — render a one-line stub instead of duplicating the
-  // full result. The message is still PRESENT (faithful to the payload), just
-  // not a second copy of the text.
-  const isPairedResult = m.role === 'tool' && m.tool_call_id && pairedIds && pairedIds.has(m.tool_call_id);
   let bodyHtml;
   if (isSys){
     bodyHtml = '<div class="nested sysnest"></div>';
@@ -666,20 +676,25 @@ function makeMsgEntry(m, n, expanded, pairedIds){
       html += `<div class="tool-card">${toolCardHtml(tc.name, tc.args_fields, i+1, {showResult:true, result:tc.result})}</div>`;
     });
     bodyHtml = html;
-  } else if (isPairedResult){
-    bodyHtml = `<div class="paired-stub">↑ result shown in the tool card above (paired by call id). Kept here because it's a real message in the payload.</div>`;
   } else {
     bodyHtml = m.text || '<span class="meta">(empty)</span>';
   }
   const sub = makeLayer({
     dot, title:`${n}. ${esc(m.role || '?')}`,
     body: bodyHtml,
-    expanded: !!expanded, isHtml: isSys || hasCards || isPairedResult
+    expanded: !!expanded, isHtml: isSys || hasCards
   });
   sub.classList.add('sub');
   const t = sub.querySelector('.layer-header .title');
   if (t){
     if (rcls) t.insertAdjacentHTML('beforeend', ` <span class="role-badge ${rcls}">${esc(m.role)}</span>`);
+    // Flag in the title that this assistant message carries tool calls (and how
+    // many) so you can see it's a tool-calling turn without expanding it.
+    if (hasCards){
+      const names = tcs.map(tc => tc.name).filter(Boolean).join(', ');
+      t.insertAdjacentHTML('beforeend',
+        ` <span class="tc-badge" title="${esc(names)}">⚒ ${tcs.length} tool call${tcs.length===1?'':'s'}</span>`);
+    }
     if (m.compacted) t.insertAdjacentHTML('beforeend', ` <span class="role-badge r-tool" title="context-compaction summary">⟲ summary</span>`);
     t.insertAdjacentHTML('beforeend',
       `<span class="est-tok" style="margin-left:6px">~${fmtNum(Math.round((m.chars||0)/4))} tok <span class="q">est</span> · ${(m.chars||0).toLocaleString()} ch</span>`);
@@ -703,6 +718,12 @@ function makeMsgEntry(m, n, expanded, pairedIds){
 function renderInputBand(container, kind, msgs, opts){
   if (!msgs.length) return;
   opts = opts || {};
+  const pairedIds = opts.pairedIds;
+  const isDropped = m => m.role === 'tool' && m.tool_call_id && pairedIds && pairedIds.has(m.tool_call_id);
+  const shown = msgs.filter(m => !isDropped(m));
+  // A band that is ONLY paired tool results (all folded into cards above) would
+  // render an empty group — skip it entirely.
+  if (!shown.length) return;
   const tags = {cached:'cached', replayed:'replayed', new:'new'};
   const notes = {
     cached: 'byte-identical every call',
@@ -711,21 +732,26 @@ function renderInputBand(container, kind, msgs, opts){
   };
   const chars = msgs.reduce((a,m)=>a+(m.chars||0), 0);
   const tok = Math.round(chars/4);
+  const dropped = msgs.length - shown.length;
+  // Count reflects the real payload; note how many are folded into cards above.
+  const countTxt = dropped
+    ? `${msgs.length} msg${msgs.length===1?'':'s'} (${dropped} tool result${dropped===1?'':'s'} folded into card${dropped===1?'':'s'}) · ${notes[kind]}`
+    : `${msgs.length} msg${msgs.length===1?'':'s'} · ${notes[kind]}`;
   const lbl = document.createElement('div');
   lbl.className = 'in-band-label b-' + kind;
   lbl.innerHTML = `<span class="ibl-tag">${tags[kind]}</span>`
-    + `<span class="ibl-count">${msgs.length} msg${msgs.length===1?'':'s'} · ${notes[kind]}</span>`
+    + `<span class="ibl-count">${countTxt}</span>`
     + `<span class="dvr"></span>`
     + `<span class="est-tok">~${fmtNum(tok)} tok <span class="q">est</span> · ${chars.toLocaleString()} ch</span>`;
   container.appendChild(lbl);
   const grp = document.createElement('div');
   grp.className = 'in-group';
-  msgs.forEach(m => {
-    // Every band starts collapsed by default (opts.expanded is false). Assistant
-    // messages render their tool calls as pretty arg cards (args + paired result
-    // in one box). The matching role=tool message is stubbed (opts.pairedIds) so
-    // the result isn't shown twice.
-    grp.appendChild(makeMsgEntry(m, m._n, opts.expanded, opts.pairedIds));
+  shown.forEach(m => {
+    // Assistant messages render their tool calls as pretty arg cards (args +
+    // paired result in one box). The matching role=tool message was filtered
+    // out above so the result isn't shown twice.
+    const entry = makeMsgEntry(m, m._n, opts.expanded, opts.pairedIds);
+    if (entry) grp.appendChild(entry);
   });
   container.appendChild(grp);
 }
