@@ -223,7 +223,8 @@ def load_prompt_snapshots(session_id):
             """
             SELECT id, message_id, turn_id, api_call_index, created_at,
                    honcho_block, honcho_tokens, total_input_tokens,
-                   cache_read_tokens, cache_write_tokens, model
+                   cache_read_tokens, cache_write_tokens, model,
+                   assembled_prompt
             FROM prompt_snapshots
             WHERE session_id = ?
             ORDER BY id ASC
@@ -336,6 +337,78 @@ def _prior_preview(role, content, timestamp, tool=None):
     }
 
 
+def _normalize_content(content):
+    """Flatten an OpenAI/Anthropic message 'content' to plain text.
+
+    Content may be a plain string, or a list of typed parts
+    ({type:'text', text:...} / {type:'tool_result', ...} / image parts, etc.).
+    We keep text verbatim (the whole point is inspecting exact words) and
+    summarize non-text parts compactly so the payload stays sane.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for p in content:
+            if isinstance(p, str):
+                out.append(p)
+            elif isinstance(p, dict):
+                t = p.get("type")
+                if t == "text" or "text" in p:
+                    out.append(p.get("text") or "")
+                elif t in ("image", "image_url", "input_image"):
+                    out.append("[image]")
+                elif t in ("tool_use", "tool_call"):
+                    out.append(f"[tool_call {p.get('name','')}] {json.dumps(p.get('input') or p.get('arguments') or {}, default=str)}")
+                elif t == "tool_result":
+                    inner = p.get("content")
+                    out.append("[tool_result] " + _normalize_content(inner))
+                else:
+                    out.append(json.dumps(p, ensure_ascii=False, default=str))
+        return "\n".join(s for s in out if s)
+    return json.dumps(content, ensure_ascii=False, default=str)
+
+
+def _parse_assembled(assembled_json):
+    """Parse the stored assembled_prompt JSON (the api_messages array as sent)
+    into a light list the frontend can render: one entry per message with role,
+    normalized text, and a char count. Returns (messages[], total_chars) or
+    (None, 0) if absent/unparseable.
+    """
+    if not assembled_json:
+        return None, 0
+    try:
+        arr = json.loads(assembled_json)
+    except Exception:
+        return None, 0
+    if not isinstance(arr, list):
+        return None, 0
+    msgs = []
+    total = 0
+    for m in arr:
+        if not isinstance(m, dict):
+            continue
+        text = _normalize_content(m.get("content"))
+        # assistant tool_calls (OpenAI-style) live alongside content
+        tcs = m.get("tool_calls")
+        if tcs and isinstance(tcs, list):
+            extra = []
+            for tc in tcs:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                extra.append(f"[tool_call {fn.get('name','')}] {fn.get('arguments','')}")
+            if extra:
+                text = (text + "\n" + "\n".join(extra)).strip() if text else "\n".join(extra)
+        total += len(text)
+        msgs.append({
+            "role": m.get("role"),
+            "text": text,
+            "chars": len(text),
+        })
+    return msgs, total
+
+
 def _take_snapshot(snapshots, i):
     """Shape the i-th captured Honcho snapshot for the frontend, or None.
 
@@ -347,7 +420,14 @@ def _take_snapshot(snapshots, i):
     if i >= len(snapshots):
         return None
     s = snapshots[i]
-    if not s or not (s.get("honcho_block") or "").strip():
+    if not s:
+        return None
+    has_block = bool((s.get("honcho_block") or "").strip())
+    assembled_msgs, assembled_chars = _parse_assembled(s.get("assembled_prompt"))
+    has_assembled = bool(assembled_msgs)
+    # Surface the snapshot if EITHER the recall block or the full assembled
+    # prompt is present — a turn can have an assembled prompt with no recall.
+    if not has_block and not has_assembled:
         return None
     return {
         "block": s.get("honcho_block"),
@@ -358,6 +438,10 @@ def _take_snapshot(snapshots, i):
         "turn_id": s.get("turn_id"),
         "api_call_index": s.get("api_call_index"),
         "model": s.get("model"),
+        # Full assembled prompt (the exact api_messages array as sent),
+        # parsed to one entry per message. None when not captured.
+        "assembled": assembled_msgs,
+        "assembled_chars": assembled_chars,
     }
 
 

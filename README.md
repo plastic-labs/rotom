@@ -81,9 +81,11 @@ What Rotom reads, and where each piece comes from:
    sessions). Without this, Rotom's Honcho lane is empty.
 
    The capture also stores the full assembled prompt (`assembled_prompt`, the
-   whole `api_messages` array as sent), but **Rotom's backend currently only
-   reads the `honcho_block` slice** — the full-prompt column is captured and
-   queryable in `state.db`, just not surfaced in the viewer UI yet.
+   whole `api_messages` array as sent). Rotom surfaces it as a **"Full assembled
+   prompt (exact payload sent)"** lane at the top of each turn — the literal
+   message array the model received, one collapsible entry per message with
+   role badges and per-message token estimates. It's the ground-truth view every
+   other lane is derived from.
 
 3. **`messages.tool_calls` / `tool_call_id`** — needed to render tool calls
    *with their arguments* in execution order. Stock Hermes does store these;
@@ -140,11 +142,15 @@ everything else works exactly the same. There's also a local light/dark toggle
 
 For any session you pick from the sidebar:
 
-- **System Prompt** — the actual assembled context the model received
-  (typically tens of thousands of characters), auto-split into its real
-  sub-sections (Persona, Memory, User Profile, Honcho context, Available Skills,
-  Session Context). This is the ground truth for "what's in my context window,"
-  not a reconstruction.
+- **Full assembled prompt** *(when `trace.capture_honcho` is on)* — the exact
+  `api_messages` array sent to the model on that turn's opening call: system
+  prefix + full replayed transcript + the recall-injected user message, one
+  collapsible entry per message with role badges and token estimates. This is
+  the literal payload; every lane below is a curated view of it.
+- **System Prompt** — the static cached prefix the model received (typically
+  tens of thousands of characters), auto-split into its real sub-sections
+  (Persona, Memory, User Profile, Honcho context, Available Skills, Session
+  Context).
 - **User Message** — the turn's user input, with token count.
 - **Ordered steps** — assistant text and tool calls **interleaved exactly as
   they executed**. Each tool call shows:

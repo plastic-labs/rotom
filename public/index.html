@@ -621,6 +621,54 @@ function renderHonchoLayer(container, honcho){
   }
 }
 
+// Full assembled prompt — the EXACT api_messages array as sent to the model on
+// this turn's opening API call (captured to prompt_snapshots.assembled_prompt
+// when trace.capture_honcho is on). This is ground truth: every other lane on
+// the page is a curated decomposition, this is the literal payload. Renders
+// nothing when not captured. Each message is collapsed by default (the array
+// is large — often 100+ messages / hundreds of KB); expand to read verbatim.
+function renderAssembledLayer(container, honcho){
+  const msgs = honcho && honcho.assembled;
+  if (!msgs || !msgs.length) return;
+  const totalChars = honcho.assembled_chars || msgs.reduce((a,m)=>a+(m.chars||0),0);
+  const totalTok = Math.round(totalChars/4);
+  const wrap = makeLayer({
+    dot:'sys', title:'Full assembled prompt (exact payload sent)', tokens:null,
+    expanded:false, isHtml:true, body:'<div class="nested" id="asmnest"></div>'
+  });
+  wrap.querySelector('.tokens') && wrap.querySelector('.tokens').remove();
+  wrap.querySelector('.layer-header .title').insertAdjacentHTML('beforeend',
+    `<span class="est-tok" style="margin-left:6px">${msgs.length} msgs · ~${fmtNum(totalTok)} tok <span class="q">est</span> · ${totalChars.toLocaleString()} chars</span>`);
+  container.appendChild(wrap);
+  const nest = wrap.querySelector('#asmnest');
+  nest.insertAdjacentHTML('beforeend',
+    `<div class="gap-note"><b>Ground truth.</b> This is the literal
+     <code>api_messages</code> array serialized at send time — the exact
+     sequence of role messages the model received on this turn's opening call,
+     including the system prefix, the full replayed transcript, and the
+     recall-injected user message. Everything else on this page is a curated
+     view of this; this is the raw thing. Captured to
+     <code>prompt_snapshots.assembled_prompt</code>.</div>`);
+  const roleDot = {system:'sys', user:'user', assistant:'assist', tool:'tool'};
+  msgs.forEach((m, i) => {
+    const dot = roleDot[m.role] || 'sys';
+    const rcls = {system:'r-system', user:'r-user', assistant:'r-assist', tool:'r-tool'}[m.role] || '';
+    const sub = makeLayer({
+      dot, title:`${i+1}. ${esc(m.role || '?')}`,
+      tokens:null, body: m.text || '<span class="meta">(empty)</span>', expanded:false
+    });
+    sub.classList.add('sub');
+    // per-message char/token estimate + role badge in the header
+    const t = sub.querySelector('.layer-header .title');
+    if (t){
+      if (rcls) t.insertAdjacentHTML('beforeend', ` <span class="role-badge ${rcls}">${esc(m.role)}</span>`);
+      t.insertAdjacentHTML('beforeend',
+        `<span class="est-tok" style="margin-left:6px">~${fmtNum(Math.round((m.chars||0)/4))} tok <span class="q">est</span> · ${(m.chars||0).toLocaleString()} ch</span>`);
+    }
+    nest.appendChild(sub);
+  });
+}
+
 function renderOriginBanner(container){
   const m = currentTrace && currentTrace.meta;
   if (!m || !m.origin) return;
@@ -696,6 +744,12 @@ function renderTurn(idx){
 
   // Origin banner — loud when the "user" messages weren't typed by Vince.
   renderOriginBanner(c);
+
+  // Full assembled prompt (ground truth — the exact api_messages array as sent).
+  // Sits at the top, above the curated role decomposition, because it's the
+  // literal payload everything else on the page is derived from. Collapsed by
+  // default; renders nothing if not captured for this turn.
+  renderAssembledLayer(c, turn.honcho);
 
   const steps = turn.steps || [];
   const nCalls = (turn.summary && turn.summary.tool_calls) || 0;

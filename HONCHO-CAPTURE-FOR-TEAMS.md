@@ -197,7 +197,7 @@ guessing. That's the whole point.
 ```
 
 The companion viewer ("Rotom" / Context Trace Viewer) that renders these
-snapshots is in this repo — see `README.md`. Note: Rotom's backend currently
-only reads the `honcho_block` slice from `prompt_snapshots`; the full
-`assembled_prompt` is captured and queryable in `state.db` but not yet surfaced
-in the viewer UI.
+snapshots is in this repo — see `README.md`. Rotom surfaces both the isolated
+`honcho_block` (the recall lane) and the full `assembled_prompt` (a "Full
+assembled prompt" lane showing the exact `api_messages` array, one collapsible
+entry per message).
