@@ -2,9 +2,13 @@
 """
 Context Trace Viewer — stateful backend for Hermes session traces.
 
-Reads from the LIVE session store: ~/.hermes/state.db (SQLite).
+Reads from the LIVE Hermes session store: ~/.hermes/state.db (SQLite).
 The old .jsonl files stopped being written in May 2026; everything since
 lives in state.db (sessions + messages tables). This backend reads that.
+
+PREREQUISITE: Hermes Agent installed and used at least once, so that
+~/.hermes/state.db exists with some sessions in it. With no DB, the server
+still starts but /sessions returns empty.
 
 Endpoints:
   GET /            -> the viewer HTML
@@ -15,10 +19,21 @@ Endpoints:
 
 Run:
   python3 server.py
-Then open http://100.108.173.72:32850/
+Then open http://localhost:32850/   (no other process required)
+
+Config via env vars (all optional, sane localhost defaults):
+  PORT       listen port                       (default 32850)
+  HOST       bind address                      (default 0.0.0.0)
+  STATE_DB   path to Hermes state.db           (default ~/.hermes/state.db)
+  TV_BASE    Television base URL for theming   (default http://127.0.0.1:32848)
+  TV_TOKEN   path to TV bearer token file      (default ~/.television/state/token)
+
+Theming is OPTIONAL: if no Television instance is reachable at TV_BASE the
+page falls back to its own built-in dark theme. Nothing breaks without TV.
 """
 
 import json
+import os
 import sqlite3
 import time
 import urllib.request
@@ -30,20 +45,27 @@ from pathlib import Path
 # TV serves the *active* canonical theme stylesheet here. We proxy it so this
 # URL-artifact page (served off our own port, outside TV's bundle pipeline) can
 # still inherit live honcho tokens. Cached briefly so a theme flip propagates.
-TV_BASE = "http://127.0.0.1:32848"
+# OPTIONAL: if TV isn't running, theming falls back to the page's built-in dark
+# theme — nothing else depends on it.
+TV_BASE = os.environ.get("TV_BASE", "http://127.0.0.1:32848")
 _CANON_CACHE = {"body": b"", "ts": 0.0}
 _CANON_TTL = 20  # seconds
 
 HERMES_HOME = Path.home() / ".hermes"
-STATE_DB = HERMES_HOME / "state.db"
-TV_TOKEN = Path.home() / ".television" / "state" / "token"
+STATE_DB = Path(os.environ.get("STATE_DB", HERMES_HOME / "state.db"))
+TV_TOKEN = Path(os.environ.get("TV_TOKEN", Path.home() / ".television" / "state" / "token"))
 
-PORT = 32850
-HOST = "0.0.0.0"
+PORT = int(os.environ.get("PORT", 32850))
+HOST = os.environ.get("HOST", "0.0.0.0")
 
 
 def _connect():
     """Read-only connection to the live state DB (won't block the writer)."""
+    if not STATE_DB.exists():
+        raise FileNotFoundError(
+            f"Hermes state DB not found at {STATE_DB}. Install Hermes Agent and "
+            f"run at least one session, or set STATE_DB to point at your state.db."
+        )
     con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     return con
