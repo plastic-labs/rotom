@@ -137,15 +137,6 @@
     }
     .origin-banner.not-you { border-color: color-mix(in srgb, var(--tool) 55%, var(--border)); background: color-mix(in srgb, var(--tool) 8%, transparent); }
     .origin-banner .ob-link { color: var(--accent); cursor: pointer; text-decoration: underline; }
-    /* prior-conversation-history lane */
-    .prior-note { font-size: 11px; color: var(--muted); margin-bottom: 10px; line-height: 1.5; }
-    .prior-list { display: flex; flex-direction: column; gap: 4px; }
-    .ph-row { display: flex; align-items: baseline; gap: 7px; font-size: 11px; padding: 3px 0; border-bottom: 1px solid var(--border-soft); }
-    .ph-row .dot { flex: none; align-self: center; }
-    .ph-role { flex: none; width: 64px; color: var(--muted); text-transform: uppercase; letter-spacing: .3px; font-size: 9px; }
-    .ph-tool { flex: none; color: var(--tool); font-weight: 600; }
-    .ph-text { flex: 1; color: var(--fg); opacity: .85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .ph-chars { flex: none; color: var(--muted); font-size: 9px; opacity: .6; }
 
     .trace { flex: 1; overflow-y: auto; padding: 16px 22px 60px; }
     .turn-head {
@@ -155,35 +146,6 @@
     .turn-head b { color: var(--fg); font-weight: 600; font-family: var(--font-brand, inherit); }
 
     .layer { border: 1px solid var(--border); background: var(--surface); margin-bottom: 10px; border-radius: 8px; overflow: hidden; }
-
-    /* ---- Role group: the TOP-LEVEL container for a turn. Each API call is a
-       sequence of chat-template messages, and every message has exactly one
-       role (system / user / assistant / tool). Rotom now makes that role the
-       outermost container; everything else (system sub-sections, the honcho
-       recall block, tool calls) nests INSIDE the role it's actually sent as.
-       This is the structural answer to "what role does X go to the model as?" */
-    .role-group {
-      border: 1px solid var(--border); border-left-width: 3px; border-radius: 10px;
-      margin-bottom: 16px; background: color-mix(in srgb, var(--surface) 60%, transparent);
-    }
-    .role-group.rg-system   { border-left-color: var(--sys); }
-    .role-group.rg-user     { border-left-color: var(--user); }
-    .role-group.rg-assistant{ border-left-color: var(--assist); }
-    .role-group.rg-tool     { border-left-color: var(--tool); }
-    .role-group > .rg-head {
-      display: flex; align-items: center; gap: 9px; padding: 8px 14px;
-      font-size: 10px; letter-spacing: .8px; text-transform: uppercase; font-weight: 700;
-    }
-    .role-group.rg-system   > .rg-head { color: var(--sys); }
-    .role-group.rg-user     > .rg-head { color: var(--user); }
-    .role-group.rg-assistant> .rg-head { color: var(--assist); }
-    .role-group.rg-tool     > .rg-head { color: var(--tool); }
-    .role-group > .rg-head .rg-role {
-      padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor;
-    }
-    .role-group > .rg-head .rg-note { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 10px; }
-    .role-group > .rg-body { padding: 4px 12px 10px; }
-    .role-group > .rg-body > .layer:last-child { margin-bottom: 4px; }
 
     .layer-header {
       padding: 9px 14px; background: var(--surface-2);
@@ -241,6 +203,89 @@
     .tc-result .tc-label { color: var(--muted); }
     .reason { color: var(--muted); font-style: italic; }
 
+    /* ---- Round-trip sections: one CALL = INPUT -> OUTPUT -> TOOLS ----
+       The single axis. Each selected API call renders three stacked bands so
+       you read the full round-trip top to bottom: what was sent, what the
+       model returned, what the tools did. Replaces the old split-brain
+       assembled-lane + separate narrative. */
+    .rt-section { margin: 0 0 12px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    .rt-section > .rt-head {
+      display: flex; align-items: center; gap: 10px; padding: 8px 13px;
+      font-size: 10px; letter-spacing: .8px; text-transform: uppercase; font-weight: 700;
+      background: var(--surface-2);
+    }
+    .rt-section.rt-input  { border-left: 3px solid var(--user); }
+    .rt-section.rt-output { border-left: 3px solid var(--assist); }
+    .rt-section.rt-tools  { border-left: 3px solid var(--tool); }
+    .rt-input  > .rt-head { color: var(--user); }
+    .rt-output > .rt-head { color: var(--assist); }
+    .rt-tools  > .rt-head { color: var(--tool); }
+    .rt-head .rt-arrow { font-weight: 700; opacity: .8; }
+    .rt-head .rt-meta { margin-left: auto; color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 10px; }
+    .rt-body { padding: 8px 12px 10px; }
+    .rt-body > .layer:last-child { margin-bottom: 4px; }
+    .rt-empty { padding: 9px 13px; color: var(--muted); font-size: 11px; font-style: italic; }
+
+    /* INPUT band groupings: cached / replayed / new */
+    .in-group { margin: 0 0 8px; }
+    .in-band-label {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 9px; letter-spacing: .6px; text-transform: uppercase;
+      color: var(--muted); padding: 4px 2px 5px; font-family: var(--font-brand, inherit);
+    }
+    .in-band-label .ibl-tag {
+      padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; font-weight: 700;
+    }
+    .in-band-label.b-cached   { color: var(--sys); }
+    .in-band-label.b-replayed { color: var(--muted); }
+    .in-band-label.b-new      { color: var(--user); }
+    .in-band-label .ibl-count { opacity: .7; font-weight: 400; }
+    .in-band-label .dvr { flex: 1; height: 1px; background: var(--border-soft); }
+
+    /* compaction badge on a call where the prefix was rewritten */
+    .compaction-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 11px; margin: 0 0 10px; border-radius: 8px;
+      border: 1px solid color-mix(in srgb, var(--tool) 55%, var(--border));
+      background: color-mix(in srgb, var(--tool) 10%, transparent);
+      color: var(--fg); font-size: 11px; line-height: 1.45;
+    }
+    .compaction-badge b { color: var(--tool); font-family: var(--font-brand, inherit); }
+
+    /* TOOLS: per-key arg fields (the real input to the tool) */
+    .tool-card { margin: 0 0 10px; border: 1px solid var(--border-soft); border-radius: 8px; overflow: hidden; }
+    .tool-card > .tcd-head {
+      display: flex; align-items: center; gap: 9px; padding: 7px 12px;
+      background: var(--color-bg-muted, var(--surface-2)); font-size: 12px;
+    }
+    .tcd-head .tcd-name { color: var(--tool); font-weight: 600; }
+    .tcd-head .tcd-n { color: var(--muted); font-size: 10px; }
+    .tcd-head .tcd-tok { margin-left: auto; color: var(--accent); font-size: 10px; opacity: .85; }
+    .tcd-body { padding: 8px 12px 4px; }
+    .arg-field { margin: 0 0 7px; }
+    .arg-field .af-key {
+      display: inline-block; font-size: 10px; letter-spacing: .4px;
+      color: var(--tool); font-weight: 600; margin-right: 8px; font-family: var(--font-brand, inherit);
+    }
+    .arg-field .af-tok { color: var(--accent); font-size: 9px; opacity: .7; margin-left: 6px; }
+    .arg-field .af-val {
+      margin: 3px 0 0; padding: 7px 10px; background: var(--bg);
+      border: 1px solid var(--border-soft); border-radius: 6px;
+      white-space: pre-wrap; word-break: break-word; font-size: 11.5px;
+      max-height: 360px; overflow-y: auto;
+    }
+    /* heavy field (replays every call) gets a warn tint on its token tag */
+    .arg-field.heavy .af-tok { color: var(--tool); font-weight: 700; opacity: 1; }
+    .arg-field.heavy .af-key::after { content: " ⟲ replays every call"; color: var(--tool); opacity: .6; font-weight: 400; text-transform: none; letter-spacing: 0; }
+    .tcd-result { margin: 4px 0 2px; }
+    .tcd-result .tcr-label { font-size: 10px; letter-spacing: .4px; text-transform: uppercase; color: var(--muted); font-family: var(--font-brand, inherit); }
+    .tcd-result .tcr-val {
+      margin: 3px 0 0; padding: 7px 10px; background: var(--bg);
+      border: 1px solid var(--border-soft); border-radius: 6px;
+      white-space: pre-wrap; word-break: break-word; font-size: 11.5px;
+      max-height: 320px; overflow-y: auto;
+    }
+
     /* API-call sub-stepper: within one user-turn Hermes makes N API calls
        (one per model round-trip / tool result). Each is a distinct payload
        sent to the LLM, so this picker pages through them. The assembled-prompt
@@ -251,6 +296,10 @@
       background: var(--accent-soft, var(--color-bg-muted));
       border: 1px solid var(--border-soft); border-radius: 8px;
     }
+    /* compaction marker on a stepper button where the prefix was rewritten */
+    .cs-btn.compacted { border-color: var(--tool); color: var(--tool); }
+    .cs-btn.compacted.active { background: var(--tool); color: var(--color-bg, #000); border-color: var(--tool); }
+    .cs-btn.compacted::after { content: "⟲"; margin-left: 2px; font-size: 9px; }
     .call-stepper .cs-label {
       font-size: 10px; letter-spacing: .5px; text-transform: uppercase;
       color: var(--muted); font-family: var(--font-brand, inherit);
@@ -477,24 +526,6 @@ function readHash(){
   return { sid, turn: turn==null ? null : parseInt(turn, 10) };
 }
 
-function makeRoleGroup(role, opts){
-  // Top-level container for one chat-template role. Everything sent to the
-  // model under this role nests inside .rg-body. opts: {note} optional caption.
-  opts = opts || {};
-  const wrap = document.createElement('div');
-  wrap.className = 'role-group rg-' + role;
-  const note = opts.note ? `<span class="rg-note">${opts.note}</span>` : '';
-  const head = document.createElement('div');
-  head.className = 'rg-head';
-  head.innerHTML = `<span class="rg-role">${esc(role)}</span>${note}`;
-  const body = document.createElement('div');
-  body.className = 'rg-body';
-  wrap.appendChild(head);
-  wrap.appendChild(body);
-  wrap._body = body;   // append child lanes here
-  return wrap;
-}
-
 function makeLayer(opts){
   // opts: {dot, title, tokens, body(html or text), expanded, isHtml, role}
   // role (optional): 'system' | 'user' | 'assistant' | 'tool' — renders a
@@ -547,36 +578,6 @@ function splitSystemPrompt(sp){
     sections.push({name:cuts[i].name, text: sp.slice(start,end).trim()});
   }
   return sections;
-}
-
-function renderSystemLayer(container, sp){
-  if (!sp) return;
-  const wrap = makeLayer({
-    dot:'sys', title:`System Prompt (assembled context)`, tokens:null,
-    expanded:false, isHtml:true, body:'<div class="nested" id="sysnest"></div>'
-  });
-  // approx token estimate (chars/4)
-  wrap.querySelector('.tokens') && wrap.querySelector('.tokens').remove();
-  wrap.querySelector('.layer-header .title').insertAdjacentHTML('beforeend',
-    `<span class="est-tok" style="margin-left:6px">~${Math.round(sp.length/4).toLocaleString()} tok <span class="q">est</span> · ${sp.length.toLocaleString()} chars</span>`);
-  container.appendChild(wrap);
-  const nest = wrap.querySelector('#sysnest');
-  // This layer is the STATIC session-level system_prompt captured once at
-  // session start. The live per-turn Honcho recall now has its own lane
-  // (rendered separately when captured) — see renderHonchoLayer.
-  nest.insertAdjacentHTML('beforeend',
-    `<div class="gap-note"><b>Static prefix.</b> This is the session-level
-     <code>system_prompt</code> captured once at session start — Persona, Memory,
-     User Profile, and the Honcho <em>tooling preamble</em>. It is byte-stable
-     and re-sent (cached) every turn. The live per-turn Honcho recall — the big
-     <code>&lt;memory-context&gt;</code> payload assembled fresh each turn — is
-     shown in its own <b>Honcho recall</b> lane below when capture is on
-     (<code>trace.capture_honcho</code>).</div>`);
-  for (const sec of splitSystemPrompt(sp)){
-    const sub = makeLayer({ title: sec.name, body: sec.text, expanded:false });
-    sub.classList.add('sub');
-    nest.appendChild(sub);
-  }
 }
 
 // Split the captured Honcho <memory-context> recall block into its real
@@ -694,57 +695,210 @@ function renderCallStepper(container, calls, selected, onPick){
   container.appendChild(wrap);
 }
 
-// Full assembled prompt — the EXACT api_messages array as sent to the model on
-// a specific API call (captured to prompt_snapshots.assembled_prompt when
-// trace.capture_honcho is on). This is ground truth: every other lane on the
-// page is a curated decomposition, this is the literal payload. Renders nothing
-// when not captured. Each message is collapsed by default (the array is large —
-// often 100+ messages / hundreds of KB); expand to read verbatim. callIdx/
-// callCount, when given, label which API call within the turn this is.
-function renderAssembledLayer(container, honcho, callIdx, callCount){
-  const msgs = honcho && honcho.assembled;
-  if (!msgs || !msgs.length) return;
-  const totalChars = honcho.assembled_chars || msgs.reduce((a,m)=>a+(m.chars||0),0);
-  const totalTok = Math.round(totalChars/4);
-  const aci = honcho.api_call_index != null ? honcho.api_call_index
-            : (callIdx != null ? callIdx+1 : null);
-  const callTag = (aci != null && callCount)
-    ? ` · call ${aci}/${callCount}` : '';
-  const wrap = makeLayer({
-    dot:'sys', title:`Full assembled prompt (exact payload sent${callTag})`, tokens:null,
-    expanded:true, isHtml:true, body:'<div class="nested" id="asmnest"></div>'
-  });
-  wrap.querySelector('.tokens') && wrap.querySelector('.tokens').remove();
-  wrap.querySelector('.layer-header .title').insertAdjacentHTML('beforeend',
-    `<span class="est-tok" style="margin-left:6px">${msgs.length} msgs · ~${fmtNum(totalTok)} tok <span class="q">est</span> · ${totalChars.toLocaleString()} chars</span>`);
-  container.appendChild(wrap);
-  const nest = wrap.querySelector('#asmnest');
-  nest.insertAdjacentHTML('beforeend',
-    `<div class="gap-note"><b>Ground truth.</b> This is the literal
-     <code>api_messages</code> array serialized at send time — the exact
-     sequence of role messages the model received on this turn's opening call,
-     including the system prefix, the full replayed transcript, and the
-     recall-injected user message. Everything else on this page is a curated
-     view of this; this is the raw thing. Captured to
-     <code>prompt_snapshots.assembled_prompt</code>.</div>`);
+// ---- Round-trip renderer: one CALL = INPUT -> OUTPUT -> TOOLS --------------
+// The single axis. For the selected API call we render the full payload that
+// was sent (INPUT, with cached/replayed parts collapsed and new parts open),
+// then what the model returned (OUTPUT), then what the tools did (TOOLS). This
+// replaces the old split-brain (assembled lane + separate narrative): there is
+// now one place that shows the round-trip, comprehensively, in order.
+
+// Build one collapsible message entry (used inside INPUT bands). Mirrors the
+// old per-message assembled rendering: role dot + badge + per-msg token est.
+// The system message gets its body split into labeled sub-sections (Persona /
+// Memory / User Profile / Skills / Session Context) so expanding the cached
+// prefix gives you navigable sections, not a 30KB wall.
+function makeMsgEntry(m, n, expanded){
   const roleDot = {system:'sys', user:'user', assistant:'assist', tool:'tool'};
-  msgs.forEach((m, i) => {
-    const dot = roleDot[m.role] || 'sys';
-    const rcls = {system:'r-system', user:'r-user', assistant:'r-assist', tool:'r-tool'}[m.role] || '';
-    const sub = makeLayer({
-      dot, title:`${i+1}. ${esc(m.role || '?')}`,
-      tokens:null, body: m.text || '<span class="meta">(empty)</span>', expanded:false
-    });
-    sub.classList.add('sub');
-    // per-message char/token estimate + role badge in the header
-    const t = sub.querySelector('.layer-header .title');
-    if (t){
-      if (rcls) t.insertAdjacentHTML('beforeend', ` <span class="role-badge ${rcls}">${esc(m.role)}</span>`);
-      t.insertAdjacentHTML('beforeend',
-        `<span class="est-tok" style="margin-left:6px">~${fmtNum(Math.round((m.chars||0)/4))} tok <span class="q">est</span> · ${(m.chars||0).toLocaleString()} ch</span>`);
-    }
-    nest.appendChild(sub);
+  const dot = roleDot[m.role] || 'sys';
+  const rcls = {system:'r-system', user:'r-user', assistant:'r-assist', tool:'r-tool'}[m.role] || '';
+  const isSys = m.role === 'system' && (m.text||'').length > 400;
+  const sub = makeLayer({
+    dot, title:`${n}. ${esc(m.role || '?')}`,
+    body: isSys ? '<div class="nested sysnest"></div>' : (m.text || '<span class="meta">(empty)</span>'),
+    expanded: !!expanded, isHtml: isSys
   });
+  sub.classList.add('sub');
+  const t = sub.querySelector('.layer-header .title');
+  if (t){
+    if (rcls) t.insertAdjacentHTML('beforeend', ` <span class="role-badge ${rcls}">${esc(m.role)}</span>`);
+    if (m.compacted) t.insertAdjacentHTML('beforeend', ` <span class="role-badge r-tool" title="context-compaction summary">⟲ summary</span>`);
+    t.insertAdjacentHTML('beforeend',
+      `<span class="est-tok" style="margin-left:6px">~${fmtNum(Math.round((m.chars||0)/4))} tok <span class="q">est</span> · ${(m.chars||0).toLocaleString()} ch</span>`);
+  }
+  if (isSys){
+    const nest = sub.querySelector('.sysnest');
+    for (const sec of splitSystemPrompt(m.text)){
+      const ss = makeLayer({ title: sec.name, body: sec.text, expanded:false });
+      ss.classList.add('sub');
+      nest.appendChild(ss);
+    }
+  }
+  return sub;
+}
+
+// One INPUT band (cached / replayed / new). Renders a label with count + token
+// weight, then the messages. `expanded` controls whether the messages start
+// open — cached/replayed start collapsed (provably-stable bytes), new starts
+// open (the delta you're actually here to read). Nothing is omitted: the
+// collapsed messages are present, one click away.
+function renderInputBand(container, kind, msgs, opts){
+  if (!msgs.length) return;
+  opts = opts || {};
+  const tags = {cached:'cached', replayed:'replayed', new:'new'};
+  const notes = {
+    cached: 'byte-identical every call',
+    replayed: `unchanged from call ${opts.prevLabel != null ? opts.prevLabel : 'n-1'}`,
+    new: 'added this call — the delta',
+  };
+  const chars = msgs.reduce((a,m)=>a+(m.chars||0), 0);
+  const tok = Math.round(chars/4);
+  const lbl = document.createElement('div');
+  lbl.className = 'in-band-label b-' + kind;
+  lbl.innerHTML = `<span class="ibl-tag">${tags[kind]}</span>`
+    + `<span class="ibl-count">${msgs.length} msg${msgs.length===1?'':'s'} · ${notes[kind]}</span>`
+    + `<span class="dvr"></span>`
+    + `<span class="est-tok">~${fmtNum(tok)} tok <span class="q">est</span> · ${chars.toLocaleString()} ch</span>`;
+  container.appendChild(lbl);
+  const grp = document.createElement('div');
+  grp.className = 'in-group';
+  msgs.forEach(m => grp.appendChild(makeMsgEntry(m, m._n, opts.expanded)));
+  container.appendChild(grp);
+}
+
+// INPUT section: the FULL assembled payload for this call, banded into
+// cached / replayed / new. honchoForCall is the recall block that rode on this
+// call (only call 1 carries it) — rendered inside the NEW band so you see how
+// it's injected into the user message, exactly where it lives in the payload.
+function renderInputSection(container, call, honchoForCall){
+  const msgs = (call && call.assembled) || [];
+  if (!msgs.length){
+    container.insertAdjacentHTML('beforeend',
+      '<div class="rt-empty">No captured payload for this call (capture was off, or this is an old session).</div>');
+    return;
+  }
+  msgs.forEach((m,i)=> m._n = i+1);
+  const totalChars = call.assembled_chars || msgs.reduce((a,m)=>a+(m.chars||0),0);
+  const totalTok = Math.round(totalChars/4);
+
+  const sec = document.createElement('div');
+  sec.className = 'rt-section rt-input';
+  sec.innerHTML = `<div class="rt-head"><span class="rt-arrow">→</span> INPUT — sent to the model
+    <span class="rt-meta">${msgs.length} msgs · ~${fmtNum(totalTok)} tok est · ${totalChars.toLocaleString()} ch</span></div>`;
+  const body = document.createElement('div'); body.className = 'rt-body';
+  sec.appendChild(body);
+  container.appendChild(sec);
+
+  // Compaction badge: this call's prefix was rewritten by the context
+  // compressor (the "what influenced this response" signal — if the model
+  // went sideways here, the summary may have eaten something it needed).
+  if (call.compacted){
+    body.insertAdjacentHTML('beforeend',
+      `<div class="compaction-badge"><b>⟲ Context compaction landed on this call.</b>
+       The prior transcript was rewritten into a structured summary by the
+       context compressor — so nothing below is "replayed unchanged" this call;
+       it's all shown. If the model's response reads oddly from here, the
+       summary may have dropped context an earlier message carried.</div>`);
+  }
+
+  // Band the messages. Cached = the system prefix (msg 1, always seen_in_prev
+  // on call 2+, but on call 1 it's "new" along with everything). Replayed =
+  // seen_in_prev and not the system message. New = !seen_in_prev.
+  const cached = [], replayed = [], fresh = [];
+  msgs.forEach((m, i) => {
+    if (m.seen_in_prev){
+      if (i === 0 && m.role === 'system') cached.push(m); else replayed.push(m);
+    } else {
+      fresh.push(m);
+    }
+  });
+  // On call 1 the system prefix is in `fresh` (nothing precedes it). Pull it
+  // out into its own cached band so it's collapsed even on the opening call —
+  // it's the byte-stable prefix regardless of call index.
+  if (!cached.length && fresh.length && fresh[0].role === 'system' && fresh[0]._n === 1){
+    cached.push(fresh.shift());
+  }
+  const prevLabel = call.prev_index != null ? call.prev_index + 1 : null;
+  renderInputBand(body, 'cached',   cached,   {expanded:false, prevLabel});
+  renderInputBand(body, 'replayed', replayed, {expanded:false, prevLabel});
+  renderInputBand(body, 'new',      fresh,    {expanded:true,  prevLabel});
+
+  // If recall rode on this call (call 1), surface its split-out sections right
+  // under the NEW band — it's appended to the user message that's in `fresh`.
+  if (honchoForCall && honchoForCall.block){
+    const honWrap = document.createElement('div');
+    honWrap.className = 'in-group';
+    renderHonchoLayer(honWrap, honchoForCall);
+    body.appendChild(honWrap);
+  }
+}
+
+// OUTPUT section: what the model RETURNED on this call — text + reasoning +
+// finish_reason. This is NOT in the assembled payload (that's input-only); it's
+// the unique content the old narrative carried. `out` is {content, reasoning,
+// finish_reason} derived from the assistant frame this call produced.
+function renderOutputSection(container, out){
+  const sec = document.createElement('div');
+  sec.className = 'rt-section rt-output';
+  const fr = out && out.finish_reason ? ` · ${esc(out.finish_reason)}` : '';
+  const tok = out ? estTok((out.content||'') + (out.reasoning||'')) : 0;
+  sec.innerHTML = `<div class="rt-head"><span class="rt-arrow">←</span> OUTPUT — model response${fr ? '<span style="opacity:.7;text-transform:none;letter-spacing:0;font-weight:400"> '+fr+'</span>' : ''}
+    <span class="rt-meta">~${fmtNum(tok)} tok est</span></div>`;
+  const body = document.createElement('div'); body.className = 'rt-body';
+  if (!out || (!(out.content||'').trim() && !out.reasoning)){
+    body.innerHTML = '<div class="rt-empty">No text returned — the model emitted tool calls only on this call.</div>';
+  } else {
+    let html = '';
+    if (out.reasoning) html += `<div class="reason">Reasoning:\n${esc(out.reasoning)}</div>\n\n`;
+    if ((out.content||'').trim()) html += esc(out.content);
+    const lyr = makeLayer({ dot:'assist', title:'Assistant', body: html, expanded:true, isHtml:true, role:'assistant' });
+    body.appendChild(lyr);
+  }
+  sec.appendChild(body);
+  container.appendChild(sec);
+}
+
+// TOOLS section: each tool call this round-trip made, with its arguments
+// pretty-printed per-key (the real INPUT TO THE TOOL — the named gap) paired
+// with its result. Heavy fields (e.g. write_file `content`) are token-weighted
+// and flagged as replaying every subsequent call. `tools` is an array of
+// {name, fields:[{key,value,chars,is_str}], result}.
+function renderToolsSection(container, tools){
+  const sec = document.createElement('div');
+  sec.className = 'rt-section rt-tools';
+  sec.innerHTML = `<div class="rt-head"><span class="rt-arrow">⇄</span> TOOLS — args in → result back
+    <span class="rt-meta">${tools.length} call${tools.length===1?'':'s'}</span></div>`;
+  const body = document.createElement('div'); body.className = 'rt-body';
+  if (!tools.length){
+    body.innerHTML = '<div class="rt-empty">No tool calls on this round-trip — the model returned a final answer.</div>';
+  } else {
+    tools.forEach((tc, i) => {
+      const argTok = (tc.fields||[]).reduce((a,f)=>a+Math.round((f.chars||0)/4), 0);
+      const card = document.createElement('div');
+      card.className = 'tool-card';
+      let fieldsHtml = '';
+      (tc.fields||[]).forEach(f => {
+        const ftok = Math.round((f.chars||0)/4);
+        const heavy = (f.chars||0) >= 2000;  // ~500+ tok field is the costly one
+        fieldsHtml += `<div class="arg-field${heavy?' heavy':''}">`
+          + `<span class="af-key">${esc(f.key)}</span>`
+          + `<span class="af-tok">~${fmtNum(ftok)} tok · ${(f.chars||0).toLocaleString()} ch</span>`
+          + `<div class="af-val">${esc(f.value)}</div></div>`;
+      });
+      if (!fieldsHtml) fieldsHtml = '<div class="rt-empty" style="padding:4px 2px">(no arguments)</div>';
+      const resTok = estTok(tc.result);
+      card.innerHTML = `<div class="tcd-head">
+          <span class="tcd-n">${i+1}.</span><span class="tcd-name">${esc(tc.name||'tool')}</span>
+          <span class="tcd-tok">args ~${fmtNum(argTok)} tok</span></div>
+        <div class="tcd-body">
+          ${fieldsHtml}
+          <div class="tcd-result"><span class="tcr-label">← result · ~${fmtNum(resTok)} tok</span>
+            <div class="tcr-val">${esc(tc.result == null ? '(no result captured)' : tc.result)}</div></div>
+        </div>`;
+      body.appendChild(card);
+    });
+  }
+  sec.appendChild(body);
+  container.appendChild(sec);
 }
 
 function renderOriginBanner(container){
@@ -770,44 +924,6 @@ function renderOriginBanner(container){
   const link = div.querySelector('.ob-link');
   if (link) link.onclick = () => { const p = link.dataset.parent; document.getElementById('session-select').value = p; selectSession(p); };
   container.appendChild(div);
-}
-
-function renderPriorLayer(container, prior){
-  if (!prior || !prior.count) return;  // first turn has no history before it
-  const msgs = prior.messages || [];
-  // Est token weight of the whole prior window (chars/4, same ~est convention).
-  // NOTE: previews are truncated, so sum chars from the stored full-length
-  // counts (m.chars), NOT the clipped m.text.
-  const priorChars = msgs.reduce((a,m)=> a + (m.chars||0), 0);
-  const priorTok = Math.round(priorChars/4);
-  const roleDot = {user:'user', assistant:'assist', tool_call:'tool', tool_result:'tool'};
-  const roleLabel = {user:'user', assistant:'assistant', tool_call:'→ call', tool_result:'← result'};
-  const rows = msgs.map(m => {
-    const dot = roleDot[m.role] || 'sys';
-    const lbl = roleLabel[m.role] || m.role;
-    const tool = m.tool ? `<span class="ph-tool">${esc(m.tool)}</span>` : '';
-    const chars = m.chars ? `<span class="ph-chars">${(m.chars).toLocaleString()} ch</span>` : '';
-    return `<div class="ph-row">
-      <span class="dot ${dot}"></span>
-      <span class="ph-role">${esc(lbl)}</span>${tool}
-      <span class="ph-text">${esc(m.text || '')}</span>${chars}
-    </div>`;
-  }).join('');
-  const wrap = makeLayer({
-    dot:'sys',
-    title:`Conversation history — ${prior.count} prior message${prior.count===1?'':'s'} already in context`,
-    tokens:null, expanded:false, isHtml:true,
-    body:`<div class="prior-note">Everything below was sent to the model on THIS
-      turn as conversation history (the transcript is re-fed each turn). The
-      per-turn view above shows only the newest message — this is the rest of
-      the window the model actually saw. Previews are truncated.</div>
-      <div class="prior-list">${rows}</div>`
-  });
-  // Header token estimate for the whole prior window.
-  wrap.querySelector('.tokens') && wrap.querySelector('.tokens').remove();
-  wrap.querySelector('.layer-header .title').insertAdjacentHTML('beforeend',
-    `<span class="est-tok" style="margin-left:6px">~${fmtNum(priorTok)} tok <span class="q">est</span> · ${priorChars.toLocaleString()} chars</span>`);
-  container.appendChild(wrap);
 }
 
 function renderTurn(idx){
@@ -858,127 +974,138 @@ function renderTurn(idx){
     <span class="meta">steps shown in execution order ↓</span>`;
   c.appendChild(head);
 
-  // ---- API-call sub-stepper + full assembled prompt -------------------------
+  // ---- Single call-stepped round-trip: INPUT -> OUTPUT -> TOOLS -------------
   // Within this one user-turn, Hermes made N API calls (one per model
   // round-trip — each tool result triggers another call with the grown
-  // transcript). Each call is a DIFFERENT payload sent to the LLM. The stepper
-  // pages through them; the assembled-prompt lane below re-renders for the
-  // selected call. Defaults to call #1 (the turn's opening payload).
-  const asmHost = document.createElement('div');
-  c.appendChild(asmHost);
+  // transcript). The stepper pages through them; for the selected call we
+  // render the full payload sent (INPUT, cached/replayed collapsed, new open),
+  // what the model returned (OUTPUT), and what the tools did (TOOLS).
+  const rtHost = document.createElement('div');
+  c.appendChild(rtHost);
   let selectedCall = 0;
   const renderCall = () => {
-    asmHost.innerHTML = '';
+    rtHost.innerHTML = '';
     if (calls.length > 1){
-      renderCallStepper(asmHost, calls, selectedCall, (i) => {
+      renderCallStepper(rtHost, calls, selectedCall, (i) => {
         selectedCall = i; renderCall();
       });
     }
-    // The selected call's exact payload (falls back to turn.honcho for old
-    // sessions that have no per-call array but do have a single snapshot).
-    const callData = calls.length ? calls[selectedCall] : turn.honcho;
-    renderAssembledLayer(asmHost, callData, calls.length ? selectedCall : null, calls.length);
+    const call = calls.length ? calls[selectedCall] : turn.honcho;
+    // Recall rides only on the turn's opening call (call 1 / index 0).
+    const honchoForCall = (selectedCall === 0) ? turn.honcho : null;
+    renderInputSection(rtHost, call, honchoForCall);
+    const rt = deriveRoundTrip(turn, selectedCall, calls);
+    renderOutputSection(rtHost, rt.output);
+    renderToolsSection(rtHost, rt.tools);
   };
   renderCall();
 
-  // ---- Turn narrative (collapsed) -------------------------------------------
-  // The full assembled prompt above is now the primary view. The per-role
-  // decomposition (system / history / user+recall / assistant / tool) is kept
-  // but demoted into ONE collapsed section: it carries things the assembled
-  // payload doesn't — the model's RESPONSE text + reasoning + finish_reason,
-  // the readable tool-call→result pairing, and the Honcho recall split into
-  // sub-sections. Expand when you want the curated narrative; the assembled
-  // prompt is the ground truth.
-  const narrLayer = makeLayer({
-    dot:'sys', title:'Turn narrative — response, tool results & role breakdown',
-    tokens:null, expanded:false, isHtml:true, body:'<div id="narrbody"></div>'
-  });
-  c.appendChild(narrLayer);
-  const narr = narrLayer.querySelector('#narrbody');
+  writeHash();
+}
 
-  // Each turn is rendered as a sequence of ROLE GROUPS — the top-level
-  // container is the chat-template role (system / user / assistant / tool),
-  // because that's the real shape of what's sent to the model. Everything
-  // else nests inside the role it actually travels as.
+// Derive the OUTPUT (model response) and TOOLS (call args -> result) for a
+// given API call within a turn. Elegant alignment: call K's output+tools ARE
+// the messages that got appended to produce call K+1's payload — i.e. call
+// K+1's "new" (non-replayed) messages (the assistant frame + tool results of
+// that round-trip). For the LAST call (no K+1 snapshot), fall back to the
+// turn's trailing steps (the final assistant text + any closing tool calls).
+function deriveRoundTrip(turn, callIdx, calls){
+  const out = { content:'', reasoning:null, finish_reason:null };
+  const tools = [];
 
-  // SYSTEM role — the static cached prefix, re-sent verbatim every turn.
-  const sysGroup = makeRoleGroup('system', {
-    note: 'static cached prefix — built once at session start, re-sent byte-identical every turn'
-  });
-  renderSystemLayer(sysGroup._body, currentTrace.system_prompt);
-  narr.appendChild(sysGroup);
-
-  // Conversation history already in context entering this turn. This is NOT a
-  // single role — it's the whole prior transcript (user + assistant + tool
-  // messages) replayed each turn — so it sits in its own neutral band rather
-  // than under one role group.
-  renderPriorLayer(narr, turn.prior);
-
-  // USER role — your message for this turn. The live Honcho <memory-context>
-  // recall is NOT its own message: it's appended to the END of this user
-  // message's content before the call. So both nest inside the SAME user
-  // group, which is the literal structure sent to the model.
-  if ((turn.user && turn.user.content != null) || (turn.honcho && turn.honcho.block)){
-    const userGroup = makeRoleGroup('user', {
-      note: 'this turn\u2019s user message \u2014 Honcho recall is appended inside it, not sent separately'
-    });
-    // Honcho recall first (it's prepended-then-content? no: appended after the
-    // base content). We show it above the raw message for readability, but the
-    // lane copy makes the append-order explicit.
-    renderHonchoLayer(userGroup._body, turn.honcho);
-    if (turn.user && turn.user.content != null){
-      const uLayer = makeLayer({
-        dot:'user', title:'User message (your text, before recall is appended)', tokens:null,
-        body: turn.user.content, expanded:true
-      });
-      addEstBadge(uLayer, estTokBadge(turn.user.content));
-      userGroup._body.appendChild(uLayer);
-    }
-    narr.appendChild(userGroup);
+  // Map captured tool-call args (structured) by name+order so we can attach
+  // pretty per-key fields to the results we pair below. Source of truth for
+  // args is the assembled payload's assistant tool_calls.
+  function toolFromAssembledMsg(m){
+    // m.tool_calls: [{name, args_fields, args_raw, chars}]
+    return (m.tool_calls || []).map(tc => ({
+      name: tc.name, fields: tc.args_fields || [], result: null, _raw: tc.args_raw
+    }));
   }
 
-  // ASSISTANT / TOOL roles — the model's output and the tool results that come
-  // back. Assistant text + its tool *calls* are one assistant message; each
-  // tool *result* returns as its own role=tool message. We group accordingly,
-  // preserving execution order.
-  let callNo = 0;
-  steps.forEach(s => {
-    if (s.kind === 'assistant'){
-      const hasText = s.content && s.content.trim();
-      if (!hasText && !s.reasoning) return; // skip empty tool-only assistant frames
-      let html = '';
-      if (s.reasoning) html += `<div class="reason">Reasoning:\n${esc(s.reasoning)}</div>\n\n`;
-      html += hasText ? esc(s.content) : '<span class="meta">(no text — emitted tool calls only)</span>';
-      const aGroup = makeRoleGroup('assistant', { note: 'model output' });
-      const aLayer = makeLayer({
-        dot:'assist', title:`Assistant${s.finish_reason?' · '+s.finish_reason:''}`,
-        tokens:null, body: html, expanded:true, isHtml:true
-      });
-      addEstBadge(aLayer, estTokBadge((s.content||'') + (s.reasoning||'')));
-      aGroup._body.appendChild(aLayer);
-      narr.appendChild(aGroup);
-    } else if (s.kind === 'tool_call'){
-      callNo++;
-      const cmd = s.command || s.arguments || '';
-      const result = s.result == null ? '(no result captured)' : s.result;
-      const body = `<div class="nested">`
-        + `<div class="tc-cmd"><span class="tc-label">→ call</span>${cmd ? esc(cmd) : '<span class="meta">(no args)</span>'} ${estTokBadge(cmd)}</div>`
-        + `<div class="tc-result"><span class="tc-label">← result</span>${esc(result)}</div>`
-        + `</div>`;
-      // The call is emitted by the assistant; the RESULT returns as a role=tool
-      // message. Grouped under tool with a note pointing back at the origin.
-      const tGroup = makeRoleGroup('tool', { note: 'result returned to the model as a tool-role message (call originates in the assistant message above)' });
-      const tLayer = makeLayer({
-        dot:'tool', title:`${callNo}. ${esc(s.name || 'tool')}`,
-        body: body, expanded:false, isHtml:true
-      });
-      // result tokens are the big driver — surface them in the header
-      addEstBadge(tLayer, estTokBadge(s.result));
-      tGroup._body.appendChild(tLayer);
-      narr.appendChild(tGroup);
+  const next = calls && calls[callIdx + 1];
+  if (next && next.assembled){
+    // The appended (new) messages on the next call = this call's round-trip.
+    const fresh = next.assembled.filter(m => !m.seen_in_prev);
+    let pendingTools = [];
+    fresh.forEach(m => {
+      if (m.role === 'assistant'){
+        if ((m.text||'').trim() && !(m.tool_calls||[]).length) out.content = m.text;
+        else if ((m.text||'').trim()){
+          // assistant text may co-exist with tool calls; keep the prose part.
+          // _normalize_content folds tool_call lines in; strip them for OUTPUT.
+          out.content = stripToolCallLines(m.text);
+        }
+        pendingTools = pendingTools.concat(toolFromAssembledMsg(m));
+      } else if (m.role === 'tool'){
+        // pair with the first unfilled pending tool of any name (order-preserving)
+        const slot = pendingTools.find(t => t.result == null);
+        if (slot) slot.result = m.text;
+      }
+    });
+    pendingTools.forEach(t => tools.push(t));
+  } else {
+    // Last call (or single-call turn with no snapshots): use the turn steps.
+    // steps interleave assistant frames and tool_call(+result) entries.
+    const steps = turn.steps || [];
+    // The trailing assistant text is the model's final OUTPUT for this call.
+    for (let i = steps.length - 1; i >= 0; i--){
+      if (steps[i].kind === 'assistant'){
+        out.content = steps[i].content || '';
+        out.reasoning = steps[i].reasoning || null;
+        out.finish_reason = steps[i].finish_reason || null;
+        break;
+      }
     }
-  });
-  writeHash();
+    // Tool calls whose results came back on THIS (final) call: those are steps
+    // that didn't already get consumed by an earlier call's snapshot. Simplest
+    // honest approach for the tail — show any tool_call steps that have results
+    // but weren't represented in a next-call snapshot. With no next snapshot we
+    // can't perfectly attribute, so for a single-call turn show all; for a
+    // multi-call turn the tail rarely has tool calls (it's the final answer).
+    if (!calls || calls.length <= 1){
+      steps.forEach(s => {
+        if (s.kind === 'tool_call'){
+          tools.push({
+            name: s.name,
+            fields: argFieldsFromStep(s),
+            result: s.result,
+          });
+        }
+      });
+    }
+  }
+  return { output: out, tools };
+}
+
+// Strip the synthetic "[tool_call name] {...}" lines the server folds into an
+// assembled assistant message's text, leaving just the model's prose for OUTPUT.
+function stripToolCallLines(text){
+  if (!text) return '';
+  return text.split('\n').filter(l => !/^\[tool_call /.test(l)).join('\n').trim();
+}
+
+// Best-effort arg fields for a turn-step tool_call (used only on the tail /
+// single-call path, where we don't have the structured assembled tool_calls).
+// The step carries `arguments` (raw JSON) + `command` (pretty single field).
+function argFieldsFromStep(s){
+  const raw = s.arguments || '';
+  if (!raw){
+    return s.command ? [{key:'(args)', value:s.command, chars:(s.command||'').length, is_str:true}] : [];
+  }
+  try{
+    const d = JSON.parse(raw);
+    if (d && typeof d === 'object' && !Array.isArray(d)){
+      return Object.keys(d).map(k => {
+        const v = d[k];
+        const val = (typeof v === 'string') ? v : JSON.stringify(v);
+        return { key:k, value:val, chars:val.length, is_str:(typeof v === 'string') };
+      });
+    }
+    return [{key:'(value)', value:JSON.stringify(d), chars:raw.length, is_str:false}];
+  }catch(e){
+    return [{key:'(raw)', value:raw, chars:raw.length, is_str:true}];
+  }
 }
 
 // ---- pinned sessions: user-local UI preference, persisted in localStorage ----

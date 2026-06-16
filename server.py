@@ -32,6 +32,7 @@ Theming is OPTIONAL: if no Television instance is reachable at TV_BASE the
 page falls back to its own built-in dark theme. Nothing breaks without TV.
 """
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -324,6 +325,34 @@ def _pretty_args(name, args):
     return json.dumps(d, ensure_ascii=False)
 
 
+def _arg_fields(args):
+    """Break a tool call's JSON arguments into ordered per-key fields so the
+    TOOLS lane can render the actual input to the tool readably AND weight the
+    heavy ones (e.g. a write_file `content` field that replays every call).
+
+    Returns a list of {key, value, chars, is_str}. Non-dict / unparseable args
+    return a single synthetic field so the raw payload is still shown.
+    """
+    if not args:
+        return []
+    try:
+        d = json.loads(args)
+    except Exception:
+        s = args if isinstance(args, str) else str(args)
+        return [{"key": "(raw)", "value": s, "chars": len(s), "is_str": True}]
+    if not isinstance(d, dict):
+        s = json.dumps(d, ensure_ascii=False)
+        return [{"key": "(value)", "value": s, "chars": len(s), "is_str": False}]
+    fields = []
+    for k, v in d.items():
+        if isinstance(v, str):
+            val, is_str = v, True
+        else:
+            val, is_str = json.dumps(v, ensure_ascii=False, default=str), False
+        fields.append({"key": k, "value": val, "chars": len(val), "is_str": is_str})
+    return fields
+
+
 def _prior_preview(role, content, timestamp, tool=None):
     """Compact, truncated preview of a prior-context message for the history lane.
 
@@ -385,11 +414,35 @@ def _normalize_content(content):
     return json.dumps(content, ensure_ascii=False, default=str)
 
 
+_COMPACTION_MARKERS = ("[CONTEXT COMPACTION]", "have been compacted")
+
+
+def _msg_sig(role, text, tool_calls):
+    """Stable per-message signature for cross-call diffing. Two messages with
+    the same role + content + tool-call args are byte-identical in the payload,
+    so the frontend can collapse them as 'replayed, unchanged'. A short hash
+    keeps the wire payload small (we don't ship full text twice to compare it).
+    """
+    h = hashlib.sha1()
+    h.update((role or "").encode("utf-8", "replace"))
+    h.update(b"\x00")
+    h.update((text or "").encode("utf-8", "replace"))
+    for tc in (tool_calls or []):
+        h.update(b"\x00")
+        h.update((tc.get("name") or "").encode("utf-8", "replace"))
+        h.update(b"\x00")
+        h.update((tc.get("args_raw") or "").encode("utf-8", "replace"))
+    return h.hexdigest()[:16]
+
+
 def _parse_assembled(assembled_json):
     """Parse the stored assembled_prompt JSON (the api_messages array as sent)
-    into a light list the frontend can render: one entry per message with role,
-    normalized text, and a char count. Returns (messages[], total_chars) or
-    (None, 0) if absent/unparseable.
+    into a list the frontend can render: one entry per message with role,
+    normalized text, a char count, and STRUCTURED tool calls (so the TOOLS lane
+    can pretty-print args per-key instead of dumping a flattened string). Each
+    message also carries a `sig` for cross-call collapse and a `compacted` flag
+    when the message is a context-compaction summary. Returns
+    (messages[], total_chars) or (None, 0) if absent/unparseable.
     """
     if not assembled_json:
         return None, 0
@@ -404,21 +457,39 @@ def _parse_assembled(assembled_json):
     for m in arr:
         if not isinstance(m, dict):
             continue
+        role = m.get("role")
         text = _normalize_content(m.get("content"))
-        # assistant tool_calls (OpenAI-style) live alongside content
+        # assistant tool_calls (OpenAI-style) live alongside content. Keep them
+        # STRUCTURED so the frontend can render args readably and weight the
+        # heavy ones (e.g. a write_file `content` field). We still fold a
+        # flattened form into `text` for the verbatim/back-compat view.
+        tool_calls = []
         tcs = m.get("tool_calls")
         if tcs and isinstance(tcs, list):
             extra = []
             for tc in tcs:
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
-                extra.append(f"[tool_call {fn.get('name','')}] {fn.get('arguments','')}")
+                name = fn.get("name", "") or ""
+                raw = fn.get("arguments", "") or ""
+                tool_calls.append({
+                    "name": name,
+                    "args_raw": raw,
+                    "args_pretty": _pretty_args(name, raw),
+                    "args_fields": _arg_fields(raw),
+                    "chars": len(raw),
+                })
+                extra.append(f"[tool_call {name}] {raw}")
             if extra:
                 text = (text + "\n" + "\n".join(extra)).strip() if text else "\n".join(extra)
+        compacted = any(mark in (text or "") for mark in _COMPACTION_MARKERS)
         total += len(text)
         msgs.append({
-            "role": m.get("role"),
+            "role": role,
             "text": text,
             "chars": len(text),
+            "tool_calls": tool_calls,
+            "sig": _msg_sig(role, _normalize_content(m.get("content")), tool_calls),
+            "compacted": compacted,
         })
     return msgs, total
 
@@ -454,6 +525,45 @@ def _shape_call(s):
     }
 
 
+def _diff_calls(calls):
+    """Tag each call's messages for the cached-collapse view.
+
+    Within a turn, call K's payload is call K-1's payload plus whatever was
+    appended (the new user message + recall on call 1; the tool result(s) that
+    triggered the round-trip on call 2+). Walk the calls in order and, for each
+    message, set `seen_in_prev` = its signature appeared in the immediately
+    previous call's payload. The frontend collapses seen-in-prev messages
+    ('replayed, unchanged') and expands the new ones ('new this call').
+
+    Also sets per-call `compacted` — True only when the compaction summary is
+    NEW this call (its sig wasn't in the previous call). A compaction happens
+    once; after that the transcript-with-summary replays normally and should
+    collapse like any other stable prefix. So we badge/force-open only the call
+    where the rewrite actually lands, not every later call that still carries
+    the (now-stable) summary message.
+    """
+    prev_sigs = set()
+    for ci, call in enumerate(calls):
+        msgs = call.get("assembled") or []
+        # A compaction summary is "new" iff it appears this call but its sig was
+        # not in the previous call. That's the call where the prefix was rewritten.
+        new_compaction = any(
+            m.get("compacted") and m.get("sig") not in prev_sigs
+            for m in msgs
+        )
+        for m in msgs:
+            m["seen_in_prev"] = (ci > 0 and m.get("sig") in prev_sigs)
+        # On the rewrite call, the prior block changed — don't pretend any of it
+        # is "replayed unchanged"; surface it.
+        if new_compaction:
+            for m in msgs:
+                m["seen_in_prev"] = False
+        call["compacted"] = new_compaction
+        call["prev_index"] = ci - 1 if ci > 0 else None
+        prev_sigs = {m.get("sig") for m in msgs}
+    return calls
+
+
 def _take_turn_calls(snapshot_groups, i):
     """For the i-th turn, return (calls[], first_call) where calls is every
     API call in that turn (each its own exact payload), shaped for the UI.
@@ -470,6 +580,7 @@ def _take_turn_calls(snapshot_groups, i):
         shaped = _shape_call(s)
         if shaped:
             calls.append(shaped)
+    _diff_calls(calls)
     first = calls[0] if calls else None
     return calls, first
 
