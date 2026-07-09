@@ -262,7 +262,7 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 ## Appendix: Television Theming (Optional)
 
-Rotom runs perfectly without [Television](https://github.com/) (TV). TV is an
+Rotom runs perfectly without [Television](https://television.run) (TV). TV is an
 optional theming dependency — if it's not running, the page falls back to its
 own built-in dark theme and everything else works exactly the same. There's
 also a local light/dark toggle (top right) that persists in `localStorage`.
