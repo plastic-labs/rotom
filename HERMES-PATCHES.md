@@ -7,8 +7,8 @@ block.
 and `~/.hermes/state.db`.
 
 This is the Hermes-side companion to Rotom (the Context Trace Viewer). Rotom
-only *reads*; this doc is the *writer* it depends on. Without these core
-changes, Rotom lists sessions but has nothing to show in the per-turn context
+only *reads*; this doc is the *writer* it depends on. Without these changes,
+Rotom lists sessions but has nothing to show in the per-turn context
 view.
 
 ---
@@ -29,127 +29,163 @@ affect the running turn or break prompt caching.
 
 ---
 
-## What was implemented
+## The plugin approach (survives `hermes update`)
 
-All changes are in your local Hermes installation at `~/.hermes/hermes-agent/`.
+Manual core-file patches to `conversation_loop.py` and `hermes_state.py` get
+clobbered every time `hermes update` does a git pull on the hermes-agent repo.
+The fix that survives updates is a **user plugin** in
+`~/.hermes/plugins/rotom-capture/`, which lives entirely outside the repo and
+is never touched by updates.
 
-### 1. New `prompt_snapshots` table — `hermes_state.py`
+Hermes exposes two lifecycle hooks that make this possible:
 
-Self-creates via `CREATE TABLE IF NOT EXISTS` on next start (no manual
-migration). Exact schema:
+- **`pre_api_request`** — fires before the API call. Receives
+  `request_messages` (the full assembled message array), plus
+  `api_request_id`, `turn_id`, `session_id`, `api_call_count`, `model`.
+- **`post_api_request`** — fires after the response. Receives
+  `api_request_id`, `turn_id`, `session_id`, `api_call_count`, `model`, and
+  `usage` (a dict with `input_tokens`, `output_tokens`, `cache_read_tokens`,
+  `cache_write_tokens`, `reasoning_tokens`, `total_tokens`).
+
+The plugin correlates the two calls by `api_request_id`: stash the assembled
+prompt + extracted Honcho block in `pre_api_request`, then write to
+`prompt_snapshots` in `post_api_request` when usage is available.
+
+### Plugin structure
+
+```
+~/.hermes/plugins/rotom-capture/
+  plugin.yaml    # name, version, hooks: [pre_api_request, post_api_request]
+  __init__.py    # register(ctx) → ctx.register_hook(...)
+```
+
+### What the plugin does
+
+1. **`_ensure_schema()`** — runs `CREATE TABLE IF NOT EXISTS prompt_snapshots`
+   against `~/.hermes/state.db` on plugin load. Self-managed; no dependency on
+   `SCHEMA_SQL` in `hermes_state.py`.
+
+2. **`_capture_enabled()`** — reads `trace.capture_honcho` from config (same
+   flag as the old core-patch approach). Returns early if disabled.
+
+3. **`_extract_honcho_block(request_messages)`** — scans the assembled messages
+   array for a `<memory-context>...</memory-context>` tag and returns the inner
+   content. The hook doesn't have direct access to `_ext_prefetch_cache`, but the
+   block is injected into the user message content, so it's recoverable from
+   `request_messages`.
+
+4. **`_pre_api_request(**kwargs)`** — serializes `request_messages` to JSON,
+   extracts the Honcho block, stashes both in a `_pending` dict keyed by
+   `api_request_id`.
+
+5. **`_post_api_request(**kwargs)`** — pops the pending entry, reads
+   `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `model`, and
+   `total_tokens` from the hook kwargs/usage dict, writes the row to
+   `prompt_snapshots`.
+
+### Enabling the plugin
+
+1. Add `rotom-capture` to `plugins.enabled` in `~/.hermes/config.yaml`:
+   ```yaml
+   plugins:
+     enabled:
+       - rotom-capture
+   ```
+
+2. Ensure `trace.capture_honcho: true` is set in config:
+   ```yaml
+   trace:
+     capture_honcho: true
+   ```
+
+3. Restart the gateway: `hermes gateway restart` (plugins are discovered at
+   startup).
+
+---
+
+## Schema
+
+The plugin's `_ensure_schema()` creates this table on load:
 
 ```sql
 CREATE TABLE IF NOT EXISTS prompt_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL REFERENCES sessions(id),
-    message_id INTEGER,
-    turn_id TEXT,
-    api_call_index INTEGER,        -- nth API call in the session
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    api_call_index INTEGER NOT NULL,
     created_at REAL NOT NULL,
-    honcho_block TEXT,             -- the isolated <memory-context> payload, verbatim
-    honcho_tokens INTEGER,         -- rough token weight of that block
-    assembled_prompt TEXT,         -- the FULL api_messages array as sent (JSON)
+    honcho_block TEXT,             -- the isolated <memory-context> payload, extracted from request_messages
+    assembled_prompt TEXT,         -- the FULL request_messages array as sent (JSON)
+    honcho_tokens INTEGER,         -- rough token weight of that block (chars/4 estimate)
     total_input_tokens INTEGER,    -- provider-reported input for this call
-    cache_read_tokens INTEGER,
-    cache_write_tokens INTEGER,
-    model TEXT
+    cache_read_tokens INTEGER,     -- provider-reported cache-read tokens
+    cache_write_tokens INTEGER,    -- provider-reported cache-write tokens
+    model TEXT,                    -- model slug for this API call
+    total_tokens INTEGER            -- provider-reported total tokens
 );
 CREATE INDEX IF NOT EXISTS idx_prompt_snapshots_session ON prompt_snapshots(session_id, id);
-CREATE INDEX IF NOT EXISTS idx_prompt_snapshots_message ON prompt_snapshots(message_id);
+CREATE INDEX IF NOT EXISTS idx_prompt_snapshots_created ON prompt_snapshots(created_at DESC);
 ```
 
 > **Note on `assembled_prompt`:** the very first cut of this captured only the
 > isolated `honcho_block` to keep storage small. It was later widened to also
-> store the full `api_messages` array (system + history + recall-injected user)
-> as JSON, because the Honcho slice alone is an incomplete window — the full
-> assembled string is what truly answers "what exact words went to the model
-> this turn." Both are stored; `honcho_block` is the denormalized slice for
-> the trend view. The full prompt is ~tens of KB per turn, so over a long
+> store the full `request_messages` array (system + history + recall-injected
+> user) as JSON, because the Honcho slice alone is an incomplete window — the
+> full assembled string is what truly answers "what exact words went to the
+> model this turn." Both are stored; `honcho_block` is the denormalized slice
+> for the trend view. The full prompt is ~tens of KB per turn, so over a long
 > session this adds up — it's flag-gated for that reason.
 
-### 2. `save_prompt_snapshot()` — `hermes_state.py`
+> **Differences from the original core-patch approach:** the plugin extracts
+> the Honcho block from `request_messages` (the assembled payload) rather than
+> capturing it at injection time from `_ext_prefetch_cache`. This is slightly
+> less precise but captures the same injected content — the block is
+> byte-identical in `request_messages` to what was assembled. The plugin also
+> writes directly to `state.db` via its own `sqlite3.connect()` rather than
+> going through `agent._session_db`, which is fine because the write is
+> out-of-band and the table is append-only.
 
-A plain `INSERT` into `prompt_snapshots`, called from the loop after the
-response returns (so the provider's token/cache numbers are available to fill
-the columns).
+---
 
-### 3. Capture hook — `agent/conversation_loop.py`
+## Safety properties
 
-Fires on the success path of each API call (it reads `canonical_usage`, which
-only exists after a successful response). Current shape:
-
-```python
-# Both honcho_block and assembled_prompt are built at request time and
-# discarded by stock Hermes. Gated off by default behind trace.capture_honcho.
-# Fully isolated in its own guard so a capture failure can never break the turn,
-# write-only / out-of-band so prompt caching is unaffected. Only writes when a
-# recall block actually accompanied this call.
-try:
-    if _captured_honcho_block:
-        from hermes_cli.config import load_config_readonly
-        _cfg = load_config_readonly()
-        _trace_cfg = _cfg.get("trace", {}) if isinstance(_cfg, dict) else {}
-        if _trace_cfg.get("capture_honcho"):
-            _assembled = None
-            try:
-                _assembled = json.dumps(api_messages, ensure_ascii=False, default=str)
-            except Exception:
-                _assembled = None
-            agent._session_db.save_prompt_snapshot(
-                session_id=agent.session_id,
-                honcho_block=_captured_honcho_block,
-                turn_id=turn_id,
-                api_call_index=api_call_count,
-                honcho_tokens=estimate_tokens_rough(_captured_honcho_block),
-                assembled_prompt=_assembled,
-                total_input_tokens=canonical_usage.input_tokens,
-                cache_read_tokens=canonical_usage.cache_read_tokens,
-                cache_write_tokens=canonical_usage.cache_write_tokens,
-                model=agent.model,
-            )
-except Exception as e:
-    logger.debug("Honcho prompt-snapshot capture failed (session=%s): %s",
-                 agent.session_id, e)
-```
-
-`_captured_honcho_block` is set once in the outer loop alongside `api_messages`
-(it reuses the block already built for injection — built once, not twice — so
-the stored block is byte-identical to what was sent). The inner loop is just
-the retry loop re-sending the same `api_messages`, so the pairing stays
-correct.
-
-**The four properties that make this safe to land in Hermes core** (mirror
-these in any Hermes contribution — they are the project's cardinal rules):
+These are the cardinal rules for any capture feature in Hermes (from
+`AGENTS.md`), and the plugin respects all of them:
 
 1. **Config flag, off by default** — `trace.capture_honcho` lives in
    `config.yaml` (read via `load_config_readonly()`). It's a behavioral flag,
    **not** a secret, so it does NOT belong in `.env`.
-2. **Crash-isolated** — the whole block is inside its own `try`; a capture
-   failure can never break the turn.
+2. **Crash-isolated** — the capture logic is inside its own `try/except`; a
+   capture failure can never break the turn.
 3. **Write-only / out-of-band** — it does not touch the assembled prompt or
    add a message, so **per-conversation prompt caching stays intact** (the
    single most important Hermes invariant — anything that mutates past
    context multiplies the user's cost).
-4. **Captured only when a recall actually accompanied the call** — gated on
-   `_captured_honcho_block` being non-empty, so no empty rows.
+4. **Only writes when a recall actually accompanied the call** — gated on
+   the extracted Honcho block being non-empty, so no empty rows.
 
 ---
 
 ## How to enable it
 
-1. **Be on a Hermes build with these changes.** The table self-creates
-   (`CREATE TABLE IF NOT EXISTS`) on next start — nothing manual. The hook
-   and `save_prompt_snapshot()` must be present in the source.
-2. **Set the flag** in `config.yaml`:
+1. **Install the plugin** at `~/.hermes/plugins/rotom-capture/` (see plugin
+   structure above). The table self-creates on plugin load — nothing manual.
+2. **Add it to `plugins.enabled`** in `config.yaml`:
+   ```yaml
+   plugins:
+     enabled:
+       - rotom-capture
+   ```
+3. **Set the flag** in `config.yaml`:
    ```yaml
    trace:
      capture_honcho: true
    ```
-3. **Restart the Hermes process.** Config + core-code changes only take
-   effect on a fresh process; flipping the flag mid-session does **not**
-   retroactively add the hook, and there is no backfill of past sessions.
-4. **Read it back** from `~/.hermes/state.db`, **read-only** so you never
-   block Hermes' writer (Hermes is the only writer):
+4. **Restart the Hermes process.** Plugins are discovered at startup; a
+   running gateway won't pick up a new plugin until restarted. There is no
+   backfill of past sessions.
+5. **Read it back** from `~/.hermes/state.db`, **read-only** so you never
+   block Hermes' writer:
    ```sql
    -- sqlite3 'file:/path/to/state.db?mode=ro'
    SELECT session_id, turn_id, honcho_tokens, total_input_tokens,
@@ -170,13 +206,17 @@ these in any Hermes contribution — they are the project's cardinal rules):
   built. (The *session*-level and *snapshot*-level token columns —
   `total_input_tokens`, `cache_read_tokens`, etc. — ARE provider truth.)
 - **Snapshots only accrue going forward.** Sessions that ran before the flag
-  was on (or before the code loaded) have zero rows — no backfill.
-- **`honcho_tokens` is a rough estimate** (`estimate_tokens_rough`), not the
+  was on (or before the plugin loaded) have zero rows — no backfill.
+- **`honcho_tokens` is a rough estimate** (`len(block) // 4`), not the
   tokenizer-exact count.
 - **Storage grows with `assembled_prompt`.** It's the full per-turn message
   array as JSON (tens of KB/turn). Flag-gated for that reason; if a
   long-running agent has it on permanently, plan for the DB growth or add a
   retention prune.
+- **Plugin extracts the Honcho block from `request_messages`** rather than
+  capturing it at injection time. The block is byte-identical in the assembled
+  payload, but if Hermes ever changes how the `<memory-context>` tag is
+  injected (wrapping, escaping, nesting), the extractor may need updating.
 
 ---
 
@@ -194,14 +234,13 @@ instead of guessing. That's the whole point.
 ## Files
 
 ```
-~/.hermes/hermes-agent/hermes_state.py             # prompt_snapshots schema + save_prompt_snapshot()
-~/.hermes/hermes-agent/agent/conversation_loop.py  # the gated capture hook
-~/.hermes/hermes-agent/hermes_cli/config.py        # trace.* config surface
-~/.hermes/state.db                                 # prompt_snapshots table lives here
+~/.hermes/plugins/rotom-capture/plugin.yaml    # plugin manifest (hooks, name, version)
+~/.hermes/plugins/rotom-capture/__init__.py    # register(), hooks, schema, extraction logic
+~/.hermes/state.db                             # prompt_snapshots table lives here
 ```
 
 The companion viewer ("Rotom" / Context Trace Viewer) that renders these
 snapshots is in this repo — see `README.md`. Rotom surfaces both the isolated
 `honcho_block` (the recall lane) and the full `assembled_prompt` (a "Full
-assembled prompt" lane showing the exact `api_messages` array, one collapsible
-entry per message).
+assembled prompt" lane showing the exact `request_messages` array, one
+collapsible entry per message).
