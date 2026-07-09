@@ -58,7 +58,7 @@ STATE_DB = Path(os.environ.get("STATE_DB", HERMES_HOME / "state.db"))
 TV_TOKEN = Path(os.environ.get("TV_TOKEN", Path.home() / ".television" / "state" / "token"))
 
 PORT = int(os.environ.get("PORT", 32850))
-HOST = os.environ.get("HOST", "0.0.0.0")
+HOST = os.environ.get("HOST", "127.0.0.1")
 
 
 def _connect():

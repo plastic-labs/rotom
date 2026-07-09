@@ -19,8 +19,8 @@ step, no framework.
 > Hermes install does **not** write the per-turn Honcho recall snapshots, and
 > the trace view depends on them. The session *list* may populate without the
 > patches; the part that makes Rotom worth running does not. Read
-> [Hermes-side requirements](#hermes-side-requirements) before sharing — your
-> friend needs the same Hermes patches, not just the same Hermes.
+> [Hermes-side requirements](#hermes-side-requirements) — you need the same
+> Hermes patches applied to your installation, not just the same Hermes version.
 
 **Prerequisite:** [Hermes Agent](https://hermes-agent.nousresearch.com/docs)
 installed and used at least once, so that `~/.hermes/state.db` exists with some
@@ -28,7 +28,7 @@ sessions in it — **plus** the Hermes core changes described below. The viewer
 reads that database; it does not generate data of its own.
 
 ```bash
-git clone git@github.com:vintrocode/rotom.git
+git clone https://github.com/plastic-labs/rotom.git
 cd rotom
 python3 server.py
 ```
@@ -46,9 +46,9 @@ You should see your recent sessions in the left sidebar. Pick one and use `←` 
 Rotom is a *reader* over Hermes' SQLite store at `~/.hermes/state.db`. It cannot
 show data Hermes never wrote, and the data it depends on comes from **deliberate
 modifications to the Hermes core** — these were built locally (see
-`HONCHO-CAPTURE-FOR-TEAMS.md` in this repo for the exact diff). They are not
-upstream stock behavior. To stand Rotom up on another machine you need the same
-changes in that machine's Hermes.
+`HERMES-PATCHES.md` in this repo for the exact diff). They are not
+upstream stock behavior. To run Rotom on your machine you need the same
+changes in your local Hermes installation.
 
 What Rotom reads, and where each piece comes from:
 
@@ -96,14 +96,15 @@ What Rotom reads, and where each piece comes from:
 > labeled `~est` — never mistake those for provider truth. Populating real
 > per-message counts was scoped but never implemented.
 
-**Bottom line for sharing:** your friend needs (a) a Hermes carrying these core
-patches — the `system_prompt` writer and the `prompt_snapshots` capture hook —
-and (b) `trace.capture_honcho: true` set with a process restart. Hand them
-`HONCHO-CAPTURE-FOR-TEAMS.md` in this repo; it has the schema, the exact hook,
-the four safety properties (config flag not `.env`, crash-isolated, out-of-band
-so prompt caching survives, capture-only-when-present), and the enable steps.
-Without the patches, Rotom runs and lists sessions but the per-turn context view
-won't have the data it's designed to show.
+**Bottom line:** you need (a) a Hermes installation carrying these core
+patches — the `system_prompt` writer and the
+`prompt_snapshots` capture hook — and (b) `trace.capture_honcho: true` set with
+a process restart. See `HERMES-PATCHES.md` in this repo; it has the schema,
+the exact hook, the four safety properties (config flag not `.env`,
+crash-isolated, out-of-band so prompt caching survives,
+capture-only-when-present), and the enable steps. Without the patches, Rotom
+runs and lists sessions but the per-turn context view won't have the data it's
+designed to show.
 
 ---
 
@@ -115,7 +116,7 @@ need to:
 | Var        | Default                          | What it does                          |
 |------------|----------------------------------|---------------------------------------|
 | `PORT`     | `32850`                          | Listen port                           |
-| `HOST`     | `0.0.0.0`                        | Bind address                          |
+| `HOST`     | `127.0.0.1`                      | Bind address (set `0.0.0.0` for remote)|
 | `STATE_DB` | `~/.hermes/state.db`             | Path to your Hermes state DB          |
 | `TV_BASE`  | `http://127.0.0.1:32848`         | Television base URL, for theming only |
 | `TV_TOKEN` | `~/.television/state/token`      | TV bearer token file, for share links |
@@ -126,15 +127,6 @@ Example — a different port and an explicit DB path:
 PORT=8080 STATE_DB=/home/me/.hermes/state.db python3 server.py
 # open http://localhost:8080/
 ```
-
-### Theming is optional
-
-Rotom can pull live theme tokens (colors + fonts) from a running
-[Television](https://github.com/) instance at `TV_BASE`, which is how it matches
-the rest of that dashboard. **You do not need Television.** If nothing is
-running at `TV_BASE`, the page falls back to its own built-in dark theme and
-everything else works exactly the same. There's also a local light/dark toggle
-(top right) that persists in `localStorage`.
 
 ---
 
@@ -215,6 +207,10 @@ files — Hermes stopped writing those in May 2026; everything since lives in
 | `GET /token`         | TV bearer token (used only for share links)                |
 | `GET /health`        | `{ "status": "ok", "port": <PORT> }`                       |
 
+> **Security note:** the `/token` endpoint serves the contents of the
+> Television bearer token file. Do not expose it to untrusted networks —
+> relevant if you set `HOST=0.0.0.0` to allow remote access.
+
 ### Turn parsing
 
 `parse_turns()` groups messages into turns (one user message + everything until
@@ -260,39 +256,33 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 ---
 
-## Appendix: how it runs on the original (Vince's) droplet
+## Appendix: Television Theming (Optional)
 
-This is the specific deployment Rotom was built for. None of it is required to
-run the app yourself — it's here as a worked example.
+Rotom runs perfectly without [Television](https://github.com/) (TV). TV is an
+optional theming dependency — if it's not running, the page falls back to its
+own built-in dark theme and everything else works exactly the same. There's
+also a local light/dark toggle (top right) that persists in `localStorage`.
 
-- Lives on a Tailscale droplet, reachable tailnet-only at
-  `http://100.108.173.72:32850/` (resolves from any device on the tailnet, not
-  off it).
-- Registered as a **Television URL artifact** on the **Interfaces** screen
-  (artifact ID `01KTWAQAFSMB0JH7PTJ57W6E3G`), so it themes to whatever `tv
-  set-theme` is set to. Departure Mono headings, Roboto Mono body.
-- Kept alive by the watchdog cron described above (job name "Context Trace
-  Viewer watchdog").
+If you *do* have a Television instance and want Rotom to match its theme,
+configure the two TV-related environment variables:
 
-Gotchas specific to that setup:
+| Var        | Default                          | What it does                          |
+|------------|----------------------------------|---------------------------------------|
+| `TV_BASE`  | `http://127.0.0.1:32848`         | Television base URL                   |
+| `TV_TOKEN` | `~/.television/state/token`      | Path to the TV bearer token file      |
 
-- TV URL artifacts render live **only in the TV Electron client** — browser TV
-  clients show a placeholder. (The app itself works in any browser at its own
-  `:32850`; this only affects viewing it *inside* TV.)
-- TV's `/artifact/<id>/` route 404s for URL artifacts (TV doesn't proxy the
-  remote page), which is why the copy-link button copies `http://<host>:32850/`
-  directly.
-- The cloud `browser_*` tools time out booting the page (a Browserbase quirk);
-  verify with `curl`, not a screenshot.
-- Logs: `/tmp/ctx-trace.log`.
+When `TV_BASE` is reachable, Rotom proxies theme assets through two optional
+endpoints:
 
----
+- **`GET /canonical.css`** — proxies the TV active-theme stylesheet so the
+  viewer picks up the same colors and fonts as the rest of the dashboard.
+- **`GET /themes/*`** — proxies TV theme font files referenced by the
+  stylesheet.
 
-## Files
+The **`GET /token`** endpoint serves the contents of the TV bearer token file
+(used to generate share links with TV). As noted in the endpoints table above,
+this endpoint should not be exposed to untrusted networks.
 
-```
-rotom/
-├── server.py            # stdlib backend (state.db reader + optional theme proxy)
-├── public/index.html    # vanilla-JS frontend
-└── README.md            # this file
-```
+If nothing is running at `TV_BASE`, these endpoints return empty or error
+responses and the viewer uses its built-in theme — no crash, no missing
+content.

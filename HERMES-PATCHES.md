@@ -1,14 +1,15 @@
 # Capturing the per-turn prompt + Honcho recall in Hermes
 
-**Audience:** teams running their own Hermes agents who want to inspect exactly
-what got sent to the model each turn — including the runtime-injected Honcho
-recall block.
-**Status:** implemented and live on the machine Rotom targets. Verified against
-`~/.hermes/hermes-agent/` source and `~/.hermes/state.db`.
+**Audience:** any developer who wants to inspect exactly what their Hermes agent
+sends to the model each turn — including the runtime-injected Honcho recall
+block.
+**Status:** implemented and verified against `~/.hermes/hermes-agent/` source
+and `~/.hermes/state.db`.
 
-This is the Hermes-side companion to Rotom (the Context Trace Viewer). Rotom only
-*reads*; this doc is the *writer* it depends on. Without these core changes,
-Rotom lists sessions but has nothing to show in the per-turn context view.
+This is the Hermes-side companion to Rotom (the Context Trace Viewer). Rotom
+only *reads*; this doc is the *writer* it depends on. Without these core
+changes, Rotom lists sessions but has nothing to show in the per-turn context
+view.
 
 ---
 
@@ -16,11 +17,11 @@ Rotom lists sessions but has nothing to show in the per-turn context view.
 
 Every turn, Hermes assembles the full prompt — system prompt + history + a
 runtime `<memory-context>` block from Honcho (Session Summary, User/AI
-Representation, Peer Card, Deductive + Inductive observations) — sends it to the
-model, and **throws the assembled string away**. Stock Hermes persists only the
-*static* `sessions.system_prompt` (captured once at session start). So the
-recalled, per-turn payload — the thing that actually shapes each response — is
-invisible after the fact.
+Representation, Peer Card, Deductive + Inductive observations) — sends it to
+the model, and **throws the assembled string away**. Stock Hermes persists
+only the *static* `sessions.system_prompt` (captured once at session start).
+So the recalled, per-turn payload — the thing that actually shapes each
+response — is invisible after the fact.
 
 The fix persists, per API call, both the isolated Honcho block and the full
 assembled prompt — write-only, out-of-band, behind a flag — so it can never
@@ -30,12 +31,12 @@ affect the running turn or break prompt caching.
 
 ## What was implemented
 
-All in `~/.hermes/hermes-agent/`.
+All changes are in your local Hermes installation at `~/.hermes/hermes-agent/`.
 
 ### 1. New `prompt_snapshots` table — `hermes_state.py`
 
-Self-creates via `CREATE TABLE IF NOT EXISTS` on next start (no manual migration).
-Exact current schema:
+Self-creates via `CREATE TABLE IF NOT EXISTS` on next start (no manual
+migration). Exact schema:
 
 ```sql
 CREATE TABLE IF NOT EXISTS prompt_snapshots (
@@ -61,15 +62,16 @@ CREATE INDEX IF NOT EXISTS idx_prompt_snapshots_message ON prompt_snapshots(mess
 > isolated `honcho_block` to keep storage small. It was later widened to also
 > store the full `api_messages` array (system + history + recall-injected user)
 > as JSON, because the Honcho slice alone is an incomplete window — the full
-> assembled string is what truly answers "what exact words went to the model this
-> turn." Both are stored; `honcho_block` is the denormalized slice for the trend
-> view. The full prompt is ~tens of KB per turn, so over a long session this adds
-> up — it's flag-gated for that reason.
+> assembled string is what truly answers "what exact words went to the model
+> this turn." Both are stored; `honcho_block` is the denormalized slice for
+> the trend view. The full prompt is ~tens of KB per turn, so over a long
+> session this adds up — it's flag-gated for that reason.
 
 ### 2. `save_prompt_snapshot()` — `hermes_state.py`
 
-A plain `INSERT` into `prompt_snapshots`, called from the loop after the response
-returns (so the provider's token/cache numbers are available to fill the columns).
+A plain `INSERT` into `prompt_snapshots`, called from the loop after the
+response returns (so the provider's token/cache numbers are available to fill
+the columns).
 
 ### 3. Capture hook — `agent/conversation_loop.py`
 
@@ -111,42 +113,43 @@ except Exception as e:
 ```
 
 `_captured_honcho_block` is set once in the outer loop alongside `api_messages`
-(it reuses the block already built for injection — built once, not twice — so the
-stored block is byte-identical to what was sent). The inner loop is just the
-retry loop re-sending the same `api_messages`, so the pairing stays correct.
+(it reuses the block already built for injection — built once, not twice — so
+the stored block is byte-identical to what was sent). The inner loop is just
+the retry loop re-sending the same `api_messages`, so the pairing stays
+correct.
 
-**The four properties that made this safe to land in Hermes core** (mirror these
-in any Hermes contribution — they are the project's cardinal rules):
+**The four properties that make this safe to land in Hermes core** (mirror
+these in any Hermes contribution — they are the project's cardinal rules):
 
 1. **Config flag, off by default** — `trace.capture_honcho` lives in
    `config.yaml` (read via `load_config_readonly()`). It's a behavioral flag,
    **not** a secret, so it does NOT belong in `.env`.
 2. **Crash-isolated** — the whole block is inside its own `try`; a capture
    failure can never break the turn.
-3. **Write-only / out-of-band** — it does not touch the assembled prompt or add
-   a message, so **per-conversation prompt caching stays intact** (the single
-   most important Hermes invariant — anything that mutates past context
-   multiplies the user's cost).
+3. **Write-only / out-of-band** — it does not touch the assembled prompt or
+   add a message, so **per-conversation prompt caching stays intact** (the
+   single most important Hermes invariant — anything that mutates past
+   context multiplies the user's cost).
 4. **Captured only when a recall actually accompanied the call** — gated on
    `_captured_honcho_block` being non-empty, so no empty rows.
 
 ---
 
-## How to enable it on your agents
+## How to enable it
 
 1. **Be on a Hermes build with these changes.** The table self-creates
-   (`CREATE TABLE IF NOT EXISTS`) on next start — nothing manual. The hook and
-   `save_prompt_snapshot()` must be present in the source.
+   (`CREATE TABLE IF NOT EXISTS`) on next start — nothing manual. The hook
+   and `save_prompt_snapshot()` must be present in the source.
 2. **Set the flag** in `config.yaml`:
    ```yaml
    trace:
      capture_honcho: true
    ```
-3. **Restart the gateway / process.** Config + core-code changes only take
+3. **Restart the Hermes process.** Config + core-code changes only take
    effect on a fresh process; flipping the flag mid-session does **not**
    retroactively add the hook, and there is no backfill of past sessions.
-4. **Read it back** from `~/.hermes/state.db`, **read-only** so you never block
-   Hermes' writer (Hermes is the only writer):
+4. **Read it back** from `~/.hermes/state.db`, **read-only** so you never
+   block Hermes' writer (Hermes is the only writer):
    ```sql
    -- sqlite3 'file:/path/to/state.db?mode=ro'
    SELECT session_id, turn_id, honcho_tokens, total_input_tokens,
@@ -158,36 +161,37 @@ in any Hermes contribution — they are the project's cardinal rules):
 
 ---
 
-## Honest caveats — read before sharing
+## Caveats
 
 - **Per-message true token counts are still NOT captured.**
-  `messages.token_count` is `NULL` for every row. Any per-message token figure a
-  viewer shows is a `chars/4` **estimate**, not provider truth. Mapping the
+  `messages.token_count` is `NULL` for every row. Any per-message token figure
+  a viewer shows is a `chars/4` **estimate**, not provider truth. Mapping the
   provider's per-call usage back onto individual messages was scoped but never
   built. (The *session*-level and *snapshot*-level token columns —
   `total_input_tokens`, `cache_read_tokens`, etc. — ARE provider truth.)
-- **Snapshots only accrue going forward.** Sessions that ran before the flag was
-  on (or before the code loaded) have zero rows — no backfill.
+- **Snapshots only accrue going forward.** Sessions that ran before the flag
+  was on (or before the code loaded) have zero rows — no backfill.
 - **`honcho_tokens` is a rough estimate** (`estimate_tokens_rough`), not the
   tokenizer-exact count.
-- **Storage grows with `assembled_prompt`.** It's the full per-turn message array
-  as JSON (tens of KB/turn). Flag-gated for that reason; if a long-running agent
-  has it on permanently, plan for the DB growth or add a retention prune.
+- **Storage grows with `assembled_prompt`.** It's the full per-turn message
+  array as JSON (tens of KB/turn). Flag-gated for that reason; if a
+  long-running agent has it on permanently, plan for the DB growth or add a
+  retention prune.
 
 ---
 
 ## Why this matters (the cost story)
 
-In observed sessions here, **cache-read tokens are the dominant cost driver**
-(one session climbed 4.59M → 7.88M cache-read across a few turns, $5.96 → $8.21)
-— the static prefix being re-read every turn. The Honcho recall block rides on
-top of that each turn. Capturing the exact per-turn prompt + the isolated Honcho
-slice is the first step to attributing and trimming context cost instead of
-guessing. That's the whole point.
+In observed sessions, **cache-read tokens are the dominant cost driver** (one
+session climbed 4.59M → 7.88M cache-read across a few turns, $5.96 → $8.21) —
+the static prefix being re-read every turn. The Honcho recall block rides on
+top of that each turn. Capturing the exact per-turn prompt + the isolated
+Honcho slice is the first step to attributing and trimming context cost
+instead of guessing. That's the whole point.
 
 ---
 
-## Files (on the machine this was built on)
+## Files
 
 ```
 ~/.hermes/hermes-agent/hermes_state.py             # prompt_snapshots schema + save_prompt_snapshot()
