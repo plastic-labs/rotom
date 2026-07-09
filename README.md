@@ -13,18 +13,18 @@ step, no framework.
 
 ## Quick start
 
-> **Heads up — Rotom requires Hermes-side changes that are NOT in stock
+> **Heads up — Rotom requires a Hermes plugin that is NOT in stock
 > Hermes.** Rotom is a reader over Hermes' `state.db`, and the data it renders is
-> persisted by deliberate local modifications to the Hermes core. A vanilla
-> Hermes install does **not** write the per-turn Honcho recall snapshots, and
-> the trace view depends on them. The session *list* may populate without the
-> patches; the part that makes Rotom worth running does not. Read
-> [Hermes-side requirements](#hermes-side-requirements) — you need the same
-> Hermes patches applied to your installation, not just the same Hermes version.
+> persisted by a plugin (`rotom-capture`) that captures per-turn prompts. A
+> vanilla Hermes install does **not** write the per-turn Honcho recall
+> snapshots, and the trace view depends on them. The session *list* may
+> populate without the plugin; the part that makes Rotom worth running does
+> not. Read [Hermes-side requirements](#hermes-side-requirements) — you need
+> the plugin installed and enabled, not just the same Hermes version.
 
 **Prerequisite:** [Hermes Agent](https://hermes-agent.nousresearch.com/docs)
 installed and used at least once, so that `~/.hermes/state.db` exists with some
-sessions in it — **plus** the Hermes core changes described below. The viewer
+sessions in it — **plus** the `rotom-capture` plugin described below. The viewer
 reads that database; it does not generate data of its own.
 
 ```bash
@@ -44,18 +44,19 @@ You should see your recent sessions in the left sidebar. Pick one and use `←` 
 ## Hermes-side requirements
 
 Rotom is a *reader* over Hermes' SQLite store at `~/.hermes/state.db`. It cannot
-show data Hermes never wrote, and the data it depends on comes from **deliberate
-modifications to the Hermes core** — these were built locally (see
-`HERMES-PATCHES.md` in this repo for the exact diff). They are not
-upstream stock behavior. To run Rotom on your machine you need the same
-changes in your local Hermes installation.
+show data Hermes never wrote, and the data it depends on comes from a
+**Hermes plugin** (`rotom-capture`) that lives in `~/.hermes/plugins/` —
+outside the Hermes repo, so it survives `hermes update` (see
+`HERMES-PATCHES.md` in this repo for the full setup guide). This is not
+upstream stock behavior. To run Rotom on your machine you need the plugin
+installed and enabled.
 
 What Rotom reads, and where each piece comes from:
 
 1. **`sessions.system_prompt`** — the system prompt captured **once at session
    start** (Persona, MEMORY, USER PROFILE, and the Honcho *tooling preamble* —
    the "use honcho_profile/..." text). This is a column on the `sessions` table
-   that the local Hermes writer populates; on the build Rotom targets it's filled
+   that stock Hermes populates; on the build Rotom targets it's filled
    for 424 of 428 sessions. Note this is the *static* prompt, **not** the
    per-turn recalled Honcho payload.
 
@@ -63,20 +64,24 @@ What Rotom reads, and where each piece comes from:
    worth anything. The per-turn Honcho recall block (`<memory-context>`: Session
    Summary, User/AI Representation, Peer Card, Deductive/Inductive observations)
    is assembled at request time, sent to the model, and **discarded by stock
-   Hermes** — never persisted. The local patch adds:
-   - a `prompt_snapshots` table (`hermes_state.py`, self-creates via
-     `CREATE TABLE IF NOT EXISTS`),
-   - a `save_prompt_snapshot()` writer (`hermes_state.py`),
-   - a capture hook in the conversation loop (`agent/conversation_loop.py`),
-     gated behind a config flag and crash-isolated.
+   Hermes** — never persisted. The `rotom-capture` plugin adds:
+   - a `prompt_snapshots` table (self-creates via `CREATE TABLE IF NOT EXISTS`
+     on plugin load),
+   - a `pre_api_request` hook that stashes the assembled prompt + extracted
+     Honcho block,
+   - a `post_api_request` hook that writes the row with token usage, gated
+     behind a config flag and crash-isolated.
 
-   **It is off by default.** To enable on a patched Hermes:
+   **It is off by default.** To enable:
    ```yaml
    # config.yaml
    trace:
      capture_honcho: true
+   plugins:
+     enabled:
+       - rotom-capture
    ```
-   Then **restart the Hermes process** — the hook only loads on a fresh process,
+   Then **restart the Hermes process** — plugins are discovered at startup,
    and snapshots only accrue going forward (there is no backfill of past
    sessions). Without this, Rotom's Honcho lane is empty.
 
@@ -96,15 +101,14 @@ What Rotom reads, and where each piece comes from:
 > labeled `~est` — never mistake those for provider truth. Populating real
 > per-message counts was scoped but never implemented.
 
-**Bottom line:** you need (a) a Hermes installation carrying these core
-patches — the `system_prompt` writer and the
-`prompt_snapshots` capture hook — and (b) `trace.capture_honcho: true` set with
-a process restart. See `HERMES-PATCHES.md` in this repo; it has the schema,
-the exact hook, the four safety properties (config flag not `.env`,
-crash-isolated, out-of-band so prompt caching survives,
-capture-only-when-present), and the enable steps. Without the patches, Rotom
-runs and lists sessions but the per-turn context view won't have the data it's
-designed to show.
+**Bottom line:** you need (a) the `rotom-capture` plugin installed in
+`~/.hermes/plugins/` and added to `plugins.enabled`, and (b)
+`trace.capture_honcho: true` set with a process restart. See
+`HERMES-PATCHES.md` in this repo; it has the schema, the plugin structure,
+the four safety properties (config flag not `.env`, crash-isolated,
+out-of-band so prompt caching survives, capture-only-when-present), and the
+enable steps. Without the plugin, Rotom runs and lists sessions but the
+per-turn context view won't have the data it's designed to show.
 
 ---
 
