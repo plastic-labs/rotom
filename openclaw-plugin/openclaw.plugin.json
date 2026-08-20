@@ -1,0 +1,13 @@
+{
+  "id": "rotom-capture",
+  "name": "Rotom Capture",
+  "description": "Write each OpenClaw model call's compiled system prompt, history, tools, and usage to ~/.openclaw/rotom-capture so Rotom can show the exact payload sent.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

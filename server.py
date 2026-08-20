@@ -1,42 +1,37 @@
 #!/usr/bin/env python3
 """
-Context Trace Viewer — stateful backend for Hermes session traces.
+Rotom — context trace viewer for any agent harness.
 
-Reads from the LIVE Hermes session store: ~/.hermes/state.db (SQLite).
-The old .jsonl files stopped being written in May 2026; everything since
-lives in state.db (sessions + messages tables). This backend reads that.
-
-PREREQUISITE: Hermes Agent installed and used at least once, so that
-~/.hermes/state.db exists with some sessions in it. With no DB, the server
-still starts but /sessions returns empty.
+Harness adapters live in harnesses/. Each one lists sessions and returns
+Hermes-shaped (meta, messages, snapshots, system_prompt) parts; this file
+assembles them into the call-stepped INPUT/OUTPUT/TOOLS view. Adding a
+third harness is a new module in harnesses/ plus one line in HARNESSES.
 
 Endpoints:
   GET /            -> the viewer HTML
-  GET /sessions    -> recent sessions (id, title, model, tokens, times)
-  GET /trace/<id>  -> { session_id, meta, system_prompt, turn_count, turns[] }
+  GET /sessions    -> { sessions, harnesses }
+  GET /trace/<id>  -> { session_id, meta, system_prompt, system_prompt_sections, turns[] }
   GET /token       -> TV bearer token (for the share button)
-  GET /health      -> { status: ok }
+  GET /health      -> { status, port, harnesses }
 
 Run:
   python3 server.py
-Then open http://localhost:32850/   (no other process required)
+Then open http://localhost:32850/
 
-Config via env vars (all optional, sane localhost defaults):
-  PORT       listen port                       (default 32850)
-  HOST       bind address                      (default 0.0.0.0)
-  STATE_DB   path to Hermes state.db           (default ~/.hermes/state.db)
-  TV_BASE    Television base URL for theming   (default http://127.0.0.1:32848)
-  TV_TOKEN   path to TV bearer token file      (default ~/.television/state/token)
+Config via env vars (all optional):
+  PORT, HOST, TV_BASE, TV_TOKEN
+  STATE_DB                 Hermes state.db          (default ~/.hermes/state.db)
+  OPENCLAW_HOME            OpenClaw state dir       (default ~/.openclaw)
+  ROTOM_OPENCLAW_CAPTURE   OpenClaw capture jsonl   (default ~/.openclaw/rotom-capture)
 
-Theming is OPTIONAL: if no Television instance is reachable at TV_BASE the
-page falls back to its own built-in dark theme. Nothing breaks without TV.
+Theming is OPTIONAL: if Television isn't reachable at TV_BASE the page falls
+back to its own built-in dark theme.
 """
 
 import hashlib
 import json
 import os
 import re
-import sqlite3
 import time
 import urllib.request
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -44,222 +39,16 @@ from socketserver import ThreadingMixIn
 from urllib.parse import urlparse, unquote
 from pathlib import Path
 
-# TV serves the *active* canonical theme stylesheet here. We proxy it so this
-# URL-artifact page (served off our own port, outside TV's bundle pipeline) can
-# still inherit live honcho tokens. Cached briefly so a theme flip propagates.
-# OPTIONAL: if TV isn't running, theming falls back to the page's built-in dark
-# theme — nothing else depends on it.
+import harnesses
+
 TV_BASE = os.environ.get("TV_BASE", "http://127.0.0.1:32848")
 _CANON_CACHE = {"body": b"", "ts": 0.0}
 _CANON_TTL = 20  # seconds
 
-HERMES_HOME = Path.home() / ".hermes"
-STATE_DB = Path(os.environ.get("STATE_DB", HERMES_HOME / "state.db"))
 TV_TOKEN = Path(os.environ.get("TV_TOKEN", Path.home() / ".television" / "state" / "token"))
 
 PORT = int(os.environ.get("PORT", 32850))
-HOST = os.environ.get("HOST", "127.0.0.1")
-
-
-def _connect():
-    """Read-only connection to the live state DB (won't block the writer)."""
-    if not STATE_DB.exists():
-        raise FileNotFoundError(
-            f"Hermes state DB not found at {STATE_DB}. Install Hermes Agent and "
-            f"run at least one session, or set STATE_DB to point at your state.db."
-        )
-    con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=5)
-    con.row_factory = sqlite3.Row
-    return con
-
-
-def _classify_origin(source, parent_session_id):
-    """Classify who actually initiated a session, for visual hierarchy.
-
-    The 'user' messages in a session were not necessarily typed by Vince:
-      - subagent  : delegated task (has a parent_session_id) — the 'user'
-                    message is the goal the PARENT agent wrote, not Vince.
-      - cron      : a scheduled job kicked it off, no human in the loop.
-      - cli       : a one-shot `hermes chat -q ...` (often a test/automation).
-      - acp       : IDE / ACP-driven.
-      - user      : a real interactive session Vince drove (discord, etc.).
-    parent_session_id wins over source: a delegated subagent can carry any
-    source string but is still a subagent.
-    """
-    if parent_session_id:
-        return "subagent"
-    s = (source or "").lower()
-    if s == "cron" or s.startswith("cron"):
-        return "cron"
-    if s == "cli":
-        return "cli"
-    if s == "acp":
-        return "acp"
-    return "user"
-
-
-def _lookup_title(session_id):
-    """Resolve a session's title (for showing a subagent's parent), or None."""
-    if not session_id:
-        return None
-    con = _connect()
-    try:
-        r = con.execute(
-            "SELECT title FROM sessions WHERE id = ?", (session_id,)
-        ).fetchone()
-        return (r["title"] if r else None)
-    except Exception:
-        return None
-    finally:
-        con.close()
-
-
-def load_sessions(limit=150):
-    """Recent, non-archived sessions that actually have messages."""
-    con = _connect()
-    try:
-        rows = con.execute(
-            """
-            SELECT s.id, s.source, s.model, s.title,
-                   s.started_at, s.ended_at, s.message_count,
-                   s.input_tokens, s.output_tokens,
-                   s.estimated_cost_usd, s.archived, s.parent_session_id
-            FROM sessions s
-            WHERE s.message_count > 0
-            ORDER BY s.started_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        out = []
-        for r in rows:
-            out.append({
-                "session_id": r["id"],
-                "display_name": (r["title"] or r["id"]),
-                "platform": r["source"],
-                "origin": _classify_origin(r["source"], r["parent_session_id"]),
-                "parent_session_id": r["parent_session_id"],
-                "model": r["model"],
-                "message_count": r["message_count"],
-                "input_tokens": r["input_tokens"] or 0,
-                "output_tokens": r["output_tokens"] or 0,
-                "last_prompt_tokens": r["input_tokens"] or 0,
-                "started_at": r["started_at"],
-                "updated_at": r["ended_at"] or r["started_at"],
-                "archived": bool(r["archived"]),
-                "cost_usd": r["estimated_cost_usd"] or 0,
-            })
-        return out
-    finally:
-        con.close()
-
-
-def load_session_meta(session_id):
-    con = _connect()
-    try:
-        r = con.execute(
-            """
-            SELECT id, source, model, title, system_prompt,
-                   started_at, ended_at, message_count,
-                   input_tokens, output_tokens, estimated_cost_usd,
-                   cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                   actual_cost_usd, api_call_count, parent_session_id
-            FROM sessions WHERE id = ?
-            """,
-            (session_id,),
-        ).fetchone()
-        if not r:
-            return None
-        return dict(r)
-    finally:
-        con.close()
-
-
-def _parse_tool_calls(raw):
-    if not raw:
-        return []
-    try:
-        tc = json.loads(raw)
-        return tc if isinstance(tc, list) else []
-    except Exception:
-        return []
-
-
-def load_messages(session_id):
-    con = _connect()
-    try:
-        rows = con.execute(
-            """
-            SELECT id, role, content, tool_call_id, tool_calls, tool_name,
-                   timestamp, token_count, finish_reason, reasoning,
-                   reasoning_content
-            FROM messages
-            WHERE session_id = ?
-            ORDER BY id ASC
-            """,
-            (session_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        con.close()
-
-
-def load_prompt_snapshots(session_id):
-    """Load ALL per-API-call snapshots, grouped by turn, in order.
-
-    Within a single user-turn Hermes makes one API call per round-trip to the
-    model (each tool call triggers another call with the growing transcript).
-    Each call has its OWN assembled_prompt — a genuinely different payload sent
-    to the LLM — so we keep every one, grouped by turn_id and ordered by
-    api_call_index (id as tiebreak).
-
-    Returns a list of turn-groups in chronological order; each group is a list
-    of snapshot dicts (the calls for that turn). The i-th group lines up with
-    the i-th parsed turn. The table only has rows when Hermes ran with
-    trace.capture_honcho on, so this returns [] gracefully on older sessions or
-    a missing table.
-    """
-    con = _connect()
-    try:
-        # Guard: table may not exist on very old viewer DBs.
-        has = con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='prompt_snapshots'"
-        ).fetchone()
-        if not has:
-            return []
-        rows = con.execute(
-            """
-            SELECT id, message_id, turn_id, api_call_index, created_at,
-                   honcho_block, honcho_tokens, total_input_tokens,
-                   cache_read_tokens, cache_write_tokens, model,
-                   assembled_prompt
-            FROM prompt_snapshots
-            WHERE session_id = ?
-            ORDER BY id ASC
-            """,
-            (session_id,),
-        ).fetchall()
-        # Group by turn_id, preserving first-seen order. A null turn_id gets its
-        # own singleton group keyed by row id so it still renders.
-        groups = {}
-        order = []
-        for r in rows:
-            d = dict(r)
-            tid = d.get("turn_id")
-            key = tid if tid else f"__call_{d['id']}"
-            if key not in groups:
-                groups[key] = []
-                order.append(key)
-            groups[key].append(d)
-        # Sort each group's calls by api_call_index (fall back to id).
-        for key in groups:
-            groups[key].sort(key=lambda d: (
-                d.get("api_call_index") if d.get("api_call_index") is not None else 0,
-                d.get("id") or 0,
-            ))
-        return [groups[k] for k in order]
-    finally:
-        con.close()
+HOST = os.environ.get("HOST", "0.0.0.0")
 
 
 def parse_turns(messages):
@@ -293,6 +82,18 @@ def parse_turns(messages):
     if current and (current["user"] or current["msgs"]):
         turns.append(current)
     return turns
+
+
+def _parse_tool_calls(raw):
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return raw
+    try:
+        tc = json.loads(raw)
+        return tc if isinstance(tc, list) else []
+    except Exception:
+        return []
 
 
 def _summarize_tool_calls(assistant_msg):
@@ -760,13 +561,8 @@ def _shape_group(group, prev_turn_sigs):
     return calls, first, last_sigs
 
 
-def build_trace(session_id):
-    meta = load_session_meta(session_id)
-    if meta is None:
-        return None
-    messages = load_messages(session_id)
+def assemble_turns(session_id, meta, messages, snapshots, system_prompt):
     raw_turns = parse_turns(messages)
-    snapshots = load_prompt_snapshots(session_id)
 
     turns = []
     # Align captured snapshot groups to REAL user-message turns by ordinal, not
@@ -782,7 +578,7 @@ def build_trace(session_id):
     # final-call signatures (cross-turn cached-collapse). Build a turn_number ->
     # raw group map first, then walk turns in order shaping as we go.
     groups_by_turn = {}
-    for group in snapshots:
+    for group in snapshots or []:
         if not group:
             continue
         # Peek the first call's user-message count without fully banding yet.
@@ -920,7 +716,7 @@ def build_trace(session_id):
     # snapshots is now a list of per-turn groups (each a list of API calls);
     # use the FIRST call per turn as that turn's representative recall (the
     # recall block is assembled once per turn and rides every call in it).
-    _first_calls = [g[0] for g in snapshots if g]
+    _first_calls = [g[0] for g in (snapshots or []) if g]
     _hon_turns = [s for s in _first_calls if (s.get("honcho_block") or "").strip()]
     honcho_summary = {
         "captured": bool(_hon_turns),
@@ -932,6 +728,12 @@ def build_trace(session_id):
         ),
     }
 
+    origin = meta.get("origin") or "user"
+    parent_title = meta.get("parent_title")
+    sp = system_prompt if system_prompt is not None else (meta.get("system_prompt") or "")
+    hmod = harnesses.harness_for(session_id)
+    markers = getattr(hmod, "PROMPT_MARKERS", None) if hmod else None
+    sections = harnesses.split_prompt(sp, markers, head="System")
     return {
         "session_id": session_id,
         "meta": {
@@ -949,15 +751,27 @@ def build_trace(session_id):
             "api_call_count": meta.get("api_call_count"),
             "cost_usd": meta.get("estimated_cost_usd"),
             "actual_cost_usd": meta.get("actual_cost_usd"),
-            "origin": _classify_origin(meta.get("source"), meta.get("parent_session_id")),
+            "origin": origin,
             "parent_session_id": meta.get("parent_session_id"),
-            "parent_title": _lookup_title(meta.get("parent_session_id")),
+            "parent_title": parent_title,
             "honcho": honcho_summary,
+            "harness": meta.get("harness") or (hmod.ID if hmod else "unknown"),
+            "session_key": meta.get("session_key"),
+            "prompt_captured": bool(meta.get("prompt_captured")),
         },
-        "system_prompt": meta.get("system_prompt") or "",
+        "system_prompt": sp,
+        "system_prompt_sections": sections,
         "turn_count": len(turns),
         "turns": turns,
     }
+
+
+def build_trace(session_id):
+    parts = harnesses.load_trace_parts(session_id)
+    if parts is None:
+        return None
+    sid, meta, messages, snapshots, system_prompt = parts
+    return assemble_turns(sid, meta, messages, snapshots, system_prompt)
 
 
 def read_token():
@@ -992,18 +806,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
-    def _json(self, obj, code=200):
-        body = json.dumps(obj).encode()
+    def _bytes(self, body, ctype, code=200, extra_headers=None):
+        if isinstance(body, str):
+            body = body.encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", ctype)
         self._cors()
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def do_OPTIONS(self):
-        self.send_response(200)
+    def _empty(self, code):
+        self.send_response(code)
         self._cors()
         self.end_headers()
+
+    def _json(self, obj, code=200):
+        self._bytes(json.dumps(obj).encode(), "application/json", code)
+
+    def do_OPTIONS(self):
+        self._empty(200)
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -1012,22 +835,19 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 html = (Path(__file__).parent / "public" / "index.html").read_bytes()
             except Exception as e:
-                self.send_response(500)
-                self.end_headers()
-                self.wfile.write(str(e).encode())
+                self._bytes(str(e).encode(), "text/plain", 500)
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self._cors()
-            self.end_headers()
-            self.wfile.write(html)
+            self._bytes(html, "text/html; charset=utf-8")
             return
 
         if path == "/sessions":
             try:
-                self._json({"sessions": load_sessions()})
+                self._json({
+                    "sessions": harnesses.list_all_sessions(),
+                    "harnesses": harnesses.catalog(),
+                })
             except Exception as e:
-                self._json({"error": str(e), "sessions": []}, 500)
+                self._json({"error": str(e), "sessions": [], "harnesses": []}, 500)
             return
 
         if path.startswith("/trace/"):
@@ -1047,41 +867,28 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/canonical.css":
-            body = fetch_canonical_css()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/css; charset=utf-8")
-            self._cors()
-            self.end_headers()
-            self.wfile.write(body)
+            self._bytes(fetch_canonical_css(), "text/css; charset=utf-8")
             return
 
-        # Proxy theme font files (Departure Mono etc.) — the canonical CSS
-        # references them via absolute /themes/... paths that would otherwise
-        # resolve against our origin and 404.
         if path.startswith("/themes/"):
             try:
                 with urllib.request.urlopen(f"{TV_BASE}{path}", timeout=4) as r:
                     body = r.read()
                     ctype = r.headers.get("Content-Type", "font/woff2")
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Cache-Control", "public, max-age=86400")
-                self._cors()
-                self.end_headers()
-                self.wfile.write(body)
+                self._bytes(body, ctype, extra_headers={"Cache-Control": "public, max-age=86400"})
             except Exception:
-                self.send_response(404)
-                self._cors()
-                self.end_headers()
+                self._empty(404)
             return
 
         if path == "/health":
-            self._json({"status": "ok", "port": PORT})
+            self._json({
+                "status": "ok",
+                "port": PORT,
+                "harnesses": harnesses.catalog(),
+            })
             return
 
-        self.send_response(404)
-        self._cors()
-        self.end_headers()
+        self._empty(404)
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
@@ -1089,8 +896,9 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 def run():
-    print(f"Context Trace Viewer on http://{HOST}:{PORT}")
-    print(f"Reading from {STATE_DB}")
+    print(f"Rotom on http://{HOST}:{PORT}")
+    for h in harnesses.catalog():
+        print(f"  {h['id']}: {'ok' if h['available'] else 'missing'}")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 
 

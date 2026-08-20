@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Rotom • Hermes</title>
+  <title>Rotom</title>
   <!-- Live honcho theme: proxied from TV's active jersey. Page inherits whatever
        `tv set-theme` is set to by default; the toggle forces a jersey locally. -->
   <link rel="stylesheet" href="/canonical.css">
@@ -125,6 +125,18 @@
     .origin-cron     { color: var(--tool); }  /* amber: scheduled */
     .origin-cli      { color: #5fd0a0; }       /* green: one-shot/automation */
     .origin-acp      { color: #8888a0; }
+    .harness-badge {
+      font-size: 9px; letter-spacing: .4px; text-transform: uppercase;
+      padding: 1px 6px; border-radius: 4px; font-weight: 600;
+      border: 1px solid currentColor; white-space: nowrap;
+    }
+    .src-filter { display: flex; gap: 4px; }
+    .src-filter button {
+      padding: 4px 10px; font-size: 11px;
+    }
+    .src-filter button.active {
+      border-color: var(--accent); background: var(--accent-soft);
+    }
     /* sidebar: tint the left edge + indent subagents so the tree reads at a glance */
     .session-item.o-subagent { border-left: 2px solid #c3a6ff; padding-left: 22px; }
     .session-item.o-cron     { border-left: 2px solid var(--tool); }
@@ -425,6 +437,9 @@
 
   <div class="controls">
     <select id="session-select"><option value="">Select session…</option></select>
+    <div class="src-filter" id="src-filter">
+      <button data-src="all" class="active">All</button>
+    </div>
     <div class="turn-nav">
       <button id="prev-turn" disabled>←</button>
       <span id="turn-label">Turn — / —</span>
@@ -574,32 +589,40 @@ function makeLayer(opts){
   return el;
 }
 
-// Split the assembled system prompt into its real sub-sections.
+// Split a system prompt into named sections. Prefer the harness-provided
+// sections from /trace when the text is the same bytes; otherwise cut on
+// markdown headers so a new harness doesn't need a frontend patch.
 function splitSystemPrompt(sp){
-  const sections = [];
-  const markers = [
-    {name:'Memory (personal notes)', re:/MEMORY \(your personal notes\)/},
-    {name:'User Profile', re:/USER PROFILE \(who the user is\)/},
-    {name:'Honcho Memory / Context', re:/# Honcho Memory|<memory-context>/},
-    {name:'Available Skills', re:/<available_skills>/},
-    {name:'Session Context', re:/## Current Session Context|Host: /},
+  if (!sp) return [];
+  const canned = currentTrace && currentTrace.system_prompt_sections;
+  if (canned && canned.length && sp === currentTrace.system_prompt) return canned;
+  const cuts = [{name:'System', idx:0}];
+  const re = /^(#{1,3})\s+(.+)$/gm;
+  let m;
+  while ((m = re.exec(sp))){
+    const name = m[2].trim().slice(0, 48);
+    cuts.push({name, idx: m.index});
+  }
+  const extras = [
+    {name:'Memory (personal notes)', needle:'MEMORY (your personal notes)'},
+    {name:'User Profile', needle:'USER PROFILE (who the user is)'},
+    {name:'Available Skills', needle:'<available_skills>'},
   ];
-  // find marker offsets
-  let cuts = [{name:'Persona + System Rules', idx:0}];
-  for (const m of markers){
-    const mm = sp.match(m.re);
-    if (mm && mm.index != null) cuts.push({name:m.name, idx:mm.index});
+  for (const e of extras){
+    const i = sp.indexOf(e.needle);
+    if (i >= 0) cuts.push({name:e.name, idx:i});
   }
   cuts.sort((a,b)=>a.idx-b.idx);
-  // dedupe identical idx
   const seen = new Set();
-  cuts = cuts.filter(c=>{ if(seen.has(c.idx)) return false; seen.add(c.idx); return true; });
-  for (let i=0;i<cuts.length;i++){
-    const start = cuts[i].idx;
-    const end = i+1<cuts.length ? cuts[i+1].idx : sp.length;
-    sections.push({name:cuts[i].name, text: sp.slice(start,end).trim()});
+  const uniq = cuts.filter(c => { if (seen.has(c.idx)) return false; seen.add(c.idx); return true; });
+  const sections = [];
+  for (let i=0;i<uniq.length;i++){
+    const start = uniq[i].idx;
+    const end = i+1<uniq.length ? uniq[i+1].idx : sp.length;
+    const text = sp.slice(start,end).trim();
+    if (text) sections.push({name:uniq[i].name, text});
   }
-  return sections;
+  return sections.length ? sections : [{name:'System', text:sp}];
 }
 
 // API-call sub-stepper. Renders a row of numbered buttons (one per API call
@@ -943,7 +966,7 @@ function renderOriginBanner(container){
   const copy = {
     subagent: ['Delegated subagent', 'The “user” message below is the <b>goal a parent agent wrote</b>, not something you typed. This session was spawned to do a focused subtask.'],
     cron:     ['Scheduled (cron) run', 'No human in the loop — a scheduled job started this. The “user” message is the cron prompt.'],
-    cli:      ['Non-interactive one-shot', 'A single <code>hermes chat -q …</code> invocation — either you scripting from a terminal, or the agent spawning a one-shot (e.g. a test/verification run). <b>Not</b> an interactive chat session. The stored source can’t tell the two apart.'],
+    cli:      ['Non-interactive one-shot', 'A single CLI invocation — either you scripting from a terminal, or the agent spawning a one-shot (e.g. a test/verification run). <b>Not</b> an interactive chat session. The stored source can’t tell the two apart.'],
     acp:      ['IDE / ACP session', 'Driven by an editor/ACP client rather than a messaging platform.'],
   }[origin] || [origin, 'Not an interactive session you drove.'];
   let parentLink = '';
@@ -1196,9 +1219,12 @@ function sessionRow(s, select){
   const date = s.started_at ? new Date(toMillis(s.started_at)).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
   const originLabel = {user:'you', subagent:'subagent', cron:'cron', cli:'one-shot', acp:'acp'}[s.origin] || s.origin || 'you';
   const originBadge = `<span class="origin-badge origin-${s.origin||'user'}">${originLabel}</span>`;
+  const h = harnessMeta(s.harness);
+  const harnessBadge = `<span class="harness-badge" style="color:${esc(h.color)}">${esc(h.label)}</span>`;
   item.innerHTML = `<button class="pin-btn" title="${isPinned(s.session_id)?'Unpin':'Pin to top'}">${PIN_SVG}</button>
     <div class="session-name">${esc(s.display_name)}</div>
     <div class="session-sub">
+      ${harnessBadge}
       ${originBadge}
       <span>${date}</span>
       <span class="pill">${s.message_count} msgs</span>
@@ -1215,14 +1241,42 @@ function sessionRow(s, select){
   return item;
 }
 
+let allSessions = [];
+let harnessCatalog = [];
+let harnessFilter = localStorage.getItem('ctxtrace-harness') || 'all';
+
+function harnessMeta(id){
+  return harnessCatalog.find(h => h.id === id) || {id: id || 'unknown', label: id || 'unknown', color: 'var(--accent)'};
+}
+
+function visibleSessions(){
+  if (!harnessFilter || harnessFilter === 'all') return allSessions;
+  return allSessions.filter(s => (s.harness || '') === harnessFilter);
+}
+
+function renderHarnessFilter(){
+  const el = document.getElementById('src-filter');
+  if (!el) return;
+  const ids = ['all', ...harnessCatalog.map(h => h.id)];
+  el.innerHTML = ids.map(id => {
+    const label = id === 'all' ? 'All' : harnessMeta(id).label;
+    const color = id === 'all' ? '' : `style="color:${harnessMeta(id).color}"`;
+    const active = id === harnessFilter ? ' class="active"' : '';
+    return `<button data-src="${id}" ${color}${active}>${label}</button>`;
+  }).join('');
+}
+
 async function loadSessions(){
   const res = await fetch(`${API}/sessions`);
   const data = await res.json();
   const select = document.getElementById('session-select');
   const list = document.getElementById('session-list');
-  const sessions = data.sessions || [];
-  // drop pins whose session no longer appears in the list (stale handles)
-  const live = new Set(sessions.map(s => s.session_id));
+  allSessions = data.sessions || [];
+  harnessCatalog = data.harnesses || harnessCatalog;
+  renderHarnessFilter();
+  const sessions = visibleSessions();
+  // drop pins whose session no longer appears in the FULL list (stale handles)
+  const live = new Set(allSessions.map(s => s.session_id));
   let changed = false;
   for (const sid of [...pinnedSet]) if (!live.has(sid)) { pinnedSet.delete(sid); changed = true; }
   if (changed) savePins(pinnedSet);
@@ -1257,6 +1311,9 @@ async function loadSessions(){
   // keep the active row highlighted across a re-render (e.g. after pinning)
   if (currentTrace) highlight(currentTrace.session_id);
   document.getElementById('status').textContent = `${sessions.length} sessions${pinned.length?` · ${pinned.length} pinned`:''}`;
+  document.querySelectorAll('#src-filter button').forEach(b => {
+    b.classList.toggle('active', b.dataset.src === harnessFilter);
+  });
 }
 
 function highlight(sid){
@@ -1286,7 +1343,7 @@ async function selectSession(sid, wantTurn){
     document.getElementById('sid-box').hidden = false;
     renderCostBar(m);
     document.getElementById('sub').textContent =
-      `${m.title||sid} · ${m.model||''} · ${(m.input_tokens||0).toLocaleString()} in / ${(m.output_tokens||0).toLocaleString()} out`;
+      `${m.harness ? m.harness+' · ' : ''}${m.title||sid} · ${m.model||''} · ${(m.input_tokens||0).toLocaleString()} in / ${(m.output_tokens||0).toLocaleString()} out`;
     document.getElementById('status').textContent = `${data.turn_count} turns · sys ${(data.system_prompt||'').length.toLocaleString()} chars`;
     if (currentTurns.length) renderTurn(currentTurnIndex);
     else document.getElementById('trace-view').innerHTML = '<div class="empty-state">This session has no turns.</div>';
@@ -1299,6 +1356,13 @@ async function selectSession(sid, wantTurn){
 document.getElementById('prev-turn').onclick = () => { if(currentTurnIndex>0){ currentTurnIndex--; renderTurn(currentTurnIndex);} };
 document.getElementById('next-turn').onclick = () => { if(currentTurnIndex<currentTurns.length-1){ currentTurnIndex++; renderTurn(currentTurnIndex);} };
 document.getElementById('session-select').onchange = e => { if(e.target.value) selectSession(e.target.value); };
+document.getElementById('src-filter').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-src]');
+  if (!btn) return;
+  harnessFilter = btn.dataset.src;
+  try { localStorage.setItem('ctxtrace-harness', harnessFilter); } catch(err){}
+  loadSessions();
+});
 document.addEventListener('keydown', e => {
   if (e.target.tagName==='SELECT') return;
   if (e.key==='ArrowLeft') document.getElementById('prev-turn').click();

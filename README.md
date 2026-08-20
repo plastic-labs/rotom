@@ -1,13 +1,17 @@
 # Rotom (Context Trace Viewer)
 
-A small web app that lets you page through [Hermes
-Agent](https://hermes-agent.nousresearch.com/docs) conversation sessions **turn
-by turn** and inspect exactly what goes into the model's context window — the
-full assembled system prompt, the user message, and every tool call paired with
-its result, all in true execution order.
+A small web app that lets you page through conversation sessions **turn
+by turn** and inspect exactly what goes into the model's context window.
 
-It's a single stdlib Python server plus one HTML file. No dependencies, no build
-step, no framework.
+Harness adapters live in `harnesses/`. Shipped:
+
+- **Hermes** — `~/.hermes/state.db` (plus the `rotom-capture` Hermes plugin)
+- **OpenClaw** — `~/.openclaw/agents/*/sessions/` jsonl transcripts
+
+The sidebar filter is built from `/sessions.harnesses`, not hardcoded. A third
+harness is a new file in `harnesses/` plus one line in `HARNESSES`.
+
+It's stdlib Python plus one HTML file. No dependencies, no build step.
 
 ---
 
@@ -109,6 +113,34 @@ the four safety properties (config flag not `.env`, crash-isolated,
 out-of-band so prompt caching survives, capture-only-when-present), and the
 enable steps. Without the plugin, Rotom runs and lists sessions but the
 per-turn context view won't have the data it's designed to show.
+
+---
+
+## OpenClaw
+
+OpenClaw sessions are read from `~/.openclaw/agents/<id>/sessions/`:
+
+- `sessions.json` — index, token totals, `systemPromptReport` (size + sha256 only)
+- `<uuid>.jsonl` — the transcript (user / assistant / toolCall / toolResult)
+- `<uuid>.trajectory.jsonl` — runtime events. **Strings over 32k chars are
+  replaced with a truncation stub**, so the compiled ~34k system prompt is
+  *not* in this file.
+
+The conversation INPUT Rotom shows for OpenClaw is reconstructed from the
+jsonl (exact). The compiled system prompt is **not persisted by stock
+OpenClaw**. Without capture, Rotom shows a stub with the reported size/hash
+and the workspace files that were injected that run.
+
+To persist the exact compiled prompt going forward, install the plugin at
+`openclaw-plugin/` in this repo:
+
+```bash
+# already linked on this machine to ~/.openclaw/extensions/rotom-capture
+# and enabled in openclaw.json with hooks.allowConversationAccess: true
+# then restart OpenClaw so llm_input/llm_output hooks load
+```
+
+Capture files land at `~/.openclaw/rotom-capture/<sessionId>.jsonl`.
 
 ---
 
