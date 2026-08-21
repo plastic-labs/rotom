@@ -156,6 +156,7 @@ need to:
 | `STATE_DB` | `~/.hermes/state.db`             | Path to your Hermes state DB          |
 | `TV_BASE`  | `http://127.0.0.1:32848`         | Television base URL, for theming only |
 | `TV_TOKEN` | `~/.television/state/token`      | TV bearer token file, for share links |
+| `ROTOM_SERVE_TOKEN` | unset                   | `1` serves `/token` to non-loopback clients (see security note) |
 
 Example — a different port and an explicit DB path:
 
@@ -240,12 +241,16 @@ files — Hermes stopped writing those in May 2026; everything since lives in
 | `GET /trace/<id>`    | `{ meta, system_prompt, turn_count, turns[] }`             |
 | `GET /canonical.css` | proxies the TV active-theme stylesheet (optional)          |
 | `GET /themes/*`      | proxies TV theme font files (optional)                     |
-| `GET /token`         | TV bearer token (used only for share links)                |
+| `GET /token`         | TV bearer token (loopback clients only by default)          |
 | `GET /health`        | `{ "status": "ok", "port": <PORT> }`                       |
 
 > **Security note:** the `/token` endpoint serves the contents of the
-> Television bearer token file. Do not expose it to untrusted networks —
-> relevant if you set `HOST=0.0.0.0` to allow remote access.
+> Television bearer token file — anyone holding it has full control of your
+> TV server. It answers **loopback clients only** and returns 403 to remote
+> ones, so binding `HOST=0.0.0.0` does not leak the token. On a trusted
+> network you can opt in with `ROTOM_SERVE_TOKEN=1`; alternatively point
+> `TV_TOKEN` at `/dev/null` to neutralize the endpoint entirely (theming
+> does not need the token).
 
 ### Turn parsing
 
@@ -290,6 +295,48 @@ curl -s -o /dev/null -w "%{http_code}\n" \
      http://127.0.0.1:32850/                     # 200
 ```
 
+(The `ss` commands above are Linux; on macOS use
+`lsof -iTCP:32850 -sTCP:LISTEN` to find the pid.)
+
+### macOS: launchd
+
+On macOS, a LaunchAgent is the idiomatic always-on setup — starts at login,
+restarts on crash, no cron needed. Save as
+`~/Library/LaunchAgents/com.plastic.rotom.plist` (adjust the two paths; add
+`HOST` = `0.0.0.0` under `EnvironmentVariables` only if you want LAN access):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.plastic.rotom</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/path/to/rotom/server.py</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/path/to/rotom</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/rotom.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/rotom.log</string>
+</dict>
+</plist>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.plastic.rotom.plist
+# after a code change:
+launchctl kickstart -k gui/$(id -u)/com.plastic.rotom
+```
+
 ---
 
 ## Appendix: Television Theming (Optional)
@@ -316,9 +363,62 @@ endpoints:
   stylesheet.
 
 The **`GET /token`** endpoint serves the contents of the TV bearer token file
-(used to generate share links with TV). As noted in the endpoints table above,
-this endpoint should not be exposed to untrusted networks.
+(used to generate share links with TV). It answers loopback clients only
+unless `ROTOM_SERVE_TOKEN=1` is set — see the security note in the
+endpoints section.
 
 If nothing is running at `TV_BASE`, these endpoints return empty or error
 responses and the viewer uses its built-in theme — no crash, no missing
 content.
+
+### Embedding Rotom as a Television card
+
+Beyond theming, Rotom makes a good persistent card on a Television screen —
+a place to dip in and out of traces without leaving the dashboard. Browser
+TV clients don't render arbitrary URL artifacts inline, so the reliable
+pattern is a tiny **path artifact that iframes Rotom**:
+
+1. Make sure Rotom is reachable from the browser that views TV (bind
+   `HOST=0.0.0.0` if TV and Rotom run on a headless box; the `/token`
+   endpoint stays loopback-only so this does not leak your TV token).
+
+2. Drop a wrapper at `~/.television/artifacts/rotom/index.html` — replace
+   `ROTOM-HOST` with the hostname TV viewers can reach:
+
+   ```html
+   <!doctype html>
+   <html lang="en">
+   <head>
+   <meta charset="utf-8">
+   <link rel="stylesheet" href="/canonical/v1/styles.css">
+   <style>
+     html, body { height: 100%; }
+     body { margin: 0; display: flex; flex-direction: column; }
+     .bar { display: flex; gap: 12px; padding: 8px 12px; font-size: 12px;
+            border-bottom: 1px solid rgba(128,128,128,.25); }
+     .bar .spacer { flex: 1; }
+     iframe { flex: 1 1 auto; width: 100%; border: 0; }
+   </style>
+   </head>
+   <body>
+     <div class="bar">
+       <strong>ROTOM</strong><span>context traces</span>
+       <span class="spacer"></span>
+       <a href="http://ROTOM-HOST:32850/" target="_blank" rel="noopener">open full ↗</a>
+     </div>
+     <iframe src="http://ROTOM-HOST:32850/" title="Rotom trace viewer"></iframe>
+   </body>
+   </html>
+   ```
+
+3. Register it (its own screen works well — Rotom is a working surface you
+   return to, not a card competing for space):
+
+   ```bash
+   tv create-screen --name "Rotom" --focus-screen
+   tv create-path-artifact --screen "<screen-id>" --title "Rotom — context traces" \
+      --path ~/.television/artifacts/rotom --focus-artifact
+   ```
+
+The iframe is live — no refresh workflow needed — and the embedded Rotom
+picks up the TV theme via `/canonical.css` like any other instance.
