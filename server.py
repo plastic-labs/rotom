@@ -48,7 +48,10 @@ _CANON_TTL = 20  # seconds
 TV_TOKEN = Path(os.environ.get("TV_TOKEN", Path.home() / ".television" / "state" / "token"))
 
 PORT = int(os.environ.get("PORT", 32850))
-HOST = os.environ.get("HOST", "0.0.0.0")
+HOST = os.environ.get("HOST", "127.0.0.1")
+# /token re-serves the Television bearer token (full TV control). Loopback
+# clients only, unless explicitly opted in for trusted networks.
+SERVE_TOKEN_REMOTE = os.environ.get("ROTOM_SERVE_TOKEN", "") == "1"
 
 
 def parse_turns(messages):
@@ -863,6 +866,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/token":
+            client = (self.client_address or ("",))[0]
+            loopback = client in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+            if not (loopback or SERVE_TOKEN_REMOTE):
+                self._json(
+                    {"error": "token endpoint is loopback-only; "
+                              "set ROTOM_SERVE_TOKEN=1 to serve it remotely"},
+                    403,
+                )
+                return
             self._json({"token": read_token()})
             return
 
