@@ -20,9 +20,9 @@ Unprefixed ids (Hermes) are tried only after no prefix matches, so a future
 `codex:` store cannot collide with a Hermes row.
 """
 
-from . import hermes, openclaw
+from . import claude_code, hermes, openclaw
 
-HARNESSES = [hermes, openclaw]
+HARNESSES = [hermes, openclaw, claude_code]
 
 
 def catalog():

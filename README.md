@@ -7,6 +7,8 @@ Harness adapters live in `harnesses/`. Shipped:
 
 - **Hermes** — `~/.hermes/state.db` (plus the `rotom-capture` Hermes plugin)
 - **OpenClaw** — `~/.openclaw/agents/*/sessions/` jsonl transcripts
+- **Claude Code** — `~/.claude/projects/*/*.jsonl` transcripts (no capture
+  plugin needed — real per-call token usage is already in the transcript)
 
 The sidebar filter is built from `/sessions.harnesses`, not hardcoded. A third
 harness is a new file in `harnesses/` plus one line in `HARNESSES`.
@@ -141,6 +143,42 @@ To persist the exact compiled prompt going forward, install the plugin at
 ```
 
 Capture files land at `~/.openclaw/rotom-capture/<sessionId>.jsonl`.
+
+---
+
+## Claude Code
+
+Claude Code sessions are read from `~/.claude/projects/<project-slug>/`:
+
+- `<session-uuid>.jsonl` — the full transcript: user prompts, tool_result
+  batches, streamed assistant chunks, and hook-output attachments
+
+**No capture plugin is needed.** Unlike Hermes and OpenClaw, the transcript
+already persists everything the trace view wants:
+
+- **Real per-call provider usage.** Every assistant record carries the
+  provider `usage` block, so Rotom shows true input / cache-read /
+  cache-write / output token counts per API call — not `chars/4` estimates.
+  (Streamed chunks share a `message.id`; the adapter merges them into one
+  message per API call.)
+- **Hook-injected context.** `SessionStart` and `UserPromptSubmit` hook
+  attachments (`additionalContext`) are captured verbatim. They populate the
+  per-turn injected-context lane — if your hooks inject memory (e.g. the
+  Honcho plugin), this is exactly what rode into the model alongside each
+  prompt. `UserPromptSubmit` attachments are written *after* the user record
+  they annotate; the adapter binds them to the preceding user message.
+- **Tool calls with arguments**, paired to their results via
+  `tool_use_id`, in execution order.
+
+What is NOT available: the compiled system prompt (Claude Code does not
+persist it), so the system layer is a stub plus the captured SessionStart
+injection. `system-reminder` blocks (CLAUDE.md, memory) ride inside user
+messages and appear there verbatim. Records with `isSidechain: true`
+(subagent transcripts) are skipped.
+
+Adapter env overrides: `CLAUDE_HOME` (default `~/.claude`) and
+`ROTOM_CLAUDE_PROJECTS` (default `$CLAUDE_HOME/projects`). Session ids are
+prefixed `cc:` in deep links.
 
 ---
 
